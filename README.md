@@ -1,7 +1,7 @@
 # SignalDesk CTI
 
 <p align="center">
-  <img src="static/icon.png" alt="SignalDesk CTI radar icon" width="66" height="66">
+  <img src="static/icon.png" alt="SignalDesk CTI radar icon" width="120" height="120">
 </p>
 
 Local-first research desk for personal cyber threat intelligence. Independent implementation — no Pharos code, assets, interface, or proprietary license reused.
