@@ -45,4 +45,32 @@ class TestAPI(unittest.TestCase):
                 time.sleep(.05)
             self.assertEqual(len(self.get('/api/stories?q=supply+chain')),1);s=next(x for x in self.get('/api/sources') if x['name']=='Fixture');self.assertTrue(s['last_success']);self.assertIsNone(s['error'])
 
+    def test_extraction_job_and_content(self):
+        import time
+        story_id=self.get('/api/stories')[0]['id']
+        job=self.post('/api/extraction/jobs',{'story_ids':[story_id]})
+        self.assertTrue(job['job_id'].startswith('JOB-'))
+        for _ in range(100):
+            job=self.get('/api/extraction/jobs/'+job['job_id'])
+            if job['state'] in ('completed','failed','cancelled'):break
+            time.sleep(.02)
+        self.assertEqual(job['state'],'completed')
+        progress=job['progress']
+        self.assertEqual(progress['total'],sum(progress[key] for key in ('completed','restricted','failed','unsupported','cancelled','pending','extracting')))
+        detail=self.get(f'/api/story/{story_id}')
+        article=detail['articles'][0]
+        self.assertEqual(article['content_level'],'L1')
+        content=self.get(f'/api/article/{article["id"]}/content')
+        self.assertEqual(content['content_level'],'L1')
+        self.assertTrue(content['contents'][0]['text_content'])
+        self.assertEqual(content['contents'][0]['word_count'],len(content['contents'][0]['text_content'].split()))
+        single=self.post(f'/api/article/{article["id"]}/extract',{})
+        self.assertTrue(single['job_id'].startswith('JOB-'))
+        for _ in range(100):
+            single=self.get('/api/extraction/jobs/'+single['job_id'])
+            if single['state'] in ('completed','failed','cancelled'):break
+            time.sleep(.02)
+        cancelled=self.post(f'/api/extraction/jobs/{single["job_id"]}/cancel',{})
+        self.assertIn(cancelled['state'],('cancelled','completed'))
+
 if __name__=='__main__':unittest.main()

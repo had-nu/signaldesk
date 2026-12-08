@@ -15,8 +15,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
+from dataclasses import replace
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from extraction.models import TERMINAL_STATUSES, ContentRecord, DocumentRecord, best_level
 
 UTC = dt.timezone.utc
 MAX_BYTES = 4 * 1024 * 1024
@@ -154,10 +156,42 @@ CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, q
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
 '''
 
+SCHEMA_VERSION=1
+EXTRACTION_SCHEMA=[
+'''CREATE TABLE IF NOT EXISTS publication_content(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, content_type TEXT NOT NULL CHECK(content_type IN ('snippet','summary','full_text','pdf')), content_format TEXT NOT NULL CHECK(content_format IN ('feed','html','pdf','text')), content_level TEXT NOT NULL CHECK(content_level IN ('L0','L1','L2','L3')), text_content TEXT NOT NULL DEFAULT '', origin_url TEXT NOT NULL, retrieved_at TEXT NOT NULL, content_hash TEXT, word_count INTEGER NOT NULL DEFAULT 0, extractor_version TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), error_reason TEXT NOT NULL DEFAULT '', is_truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)''',
+'''CREATE INDEX IF NOT EXISTS publication_content_article ON publication_content(article_id)''',
+'''CREATE INDEX IF NOT EXISTS publication_content_level ON publication_content(article_id,content_level)''',
+'''CREATE UNIQUE INDEX IF NOT EXISTS publication_content_unique ON publication_content(article_id,content_type,origin_url,content_hash)''',
+'''CREATE TABLE IF NOT EXISTS publication_documents(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', mime_type TEXT NOT NULL DEFAULT '', file_hash TEXT NOT NULL DEFAULT '', file_size INTEGER, page_count INTEGER, retrieved_at TEXT, extraction_status TEXT NOT NULL CHECK(extraction_status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), error_reason TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '', UNIQUE(article_id,url))''',
+'''CREATE INDEX IF NOT EXISTS publication_documents_article ON publication_documents(article_id)''',
+'''CREATE TABLE IF NOT EXISTS extraction_jobs(id INTEGER PRIMARY KEY, created TEXT NOT NULL, started TEXT, finished TEXT, state TEXT NOT NULL CHECK(state IN ('pending','extracting','completed','cancelled','failed')), force_refresh INTEGER NOT NULL DEFAULT 0, include_pdf INTEGER NOT NULL DEFAULT 1, total INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')''',
+'''CREATE TABLE IF NOT EXISTS extraction_job_items(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES extraction_jobs(id) ON DELETE CASCADE, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), reason TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL, UNIQUE(job_id,article_id))''',
+'''CREATE INDEX IF NOT EXISTS extraction_job_items_job ON extraction_job_items(job_id,status)''',
+]
+
 class Store:
     def __init__(self,path):
         self.path=str(path); self.refresh_lock=threading.Lock(); self.refresh_state={'running':False,'message':'Idle'}
         with self.db() as c: c.executescript(SCHEMA)
+        self.migrate()
+        self.recover_jobs()
+    def migrate(self):
+        with self.db() as c:
+            version=c.execute('PRAGMA user_version').fetchone()[0]
+            if version>=SCHEMA_VERSION: return
+            if version!=0: raise ValueError(f'Unsupported database schema version {version}')
+            for statement in EXTRACTION_SCHEMA: c.execute(statement)
+            stamp=now()
+            legacy=c.execute('SELECT a.id,a.url,a.body,a.collected FROM articles a WHERE NOT EXISTS (SELECT 1 FROM publication_content pc WHERE pc.article_id=a.id)').fetchall()
+            for row in legacy:
+                text=(row['body'] or '').strip()
+                self._insert_content(c,row['id'],ContentRecord('snippet','feed','L1' if text else 'L0',text,row['url'],extractor_version='legacy-feed-v0',retrieved_at=row['collected'] or stamp))
+            c.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+    def recover_jobs(self):
+        with self.db() as c:
+            stamp=now()
+            c.execute("UPDATE extraction_job_items SET status='failed',reason=?,updated=? WHERE status IN ('pending','extracting') AND job_id IN (SELECT id FROM extraction_jobs WHERE state IN ('pending','extracting'))",('Interrupted by application restart',stamp))
+            c.execute("UPDATE extraction_jobs SET state='failed',finished=?,error=? WHERE state IN ('pending','extracting')",(stamp,'Interrupted by application restart'))
     @contextlib.contextmanager
     def db(self):
         c=sqlite3.connect(self.path,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA journal_mode=WAL')
@@ -195,7 +229,9 @@ class Store:
                             best=score; sid=old['story_id']; reason=f'Candidate title match {min(score,1):.2f}; shared: '+', '.join(shared[:8])
                 stamp=now()
                 if not sid: sid=c.execute('INSERT INTO stories(title,created,updated,demo) VALUES(?,?,?,?)',(a['title'],stamp,stamp,int(demo))).lastrowid
-                c.execute('INSERT INTO articles(source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(source_id,sid,a['title'],a['url'],a['text'],a.get('published'),stamp,h,json.dumps(ent),json.dumps(cat),reason,int(demo)))
+                article_id=c.execute('INSERT INTO articles(source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(source_id,sid,a['title'],a['url'],a['text'],a.get('published'),stamp,h,json.dumps(ent),json.dumps(cat),reason,int(demo))).lastrowid
+                text=(a['text'] or '').strip()
+                self._insert_content(c,article_id,ContentRecord('snippet','feed','L1' if text else 'L0',text,a['url'],extractor_version='feed-v1',retrieved_at=stamp))
                 c.execute('UPDATE stories SET updated=? WHERE id=?',(stamp,sid)); added+=1
         return added
     def refresh(self):
@@ -237,7 +273,7 @@ class Store:
         clauses,args,query=filters
         limit=max(1,min(int(limit),250));offset=max(0,int(offset))
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
-        sql='SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id'
+        sql='SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators,(SELECT max(pc.content_level) FROM publication_content pc JOIN articles ax ON ax.id=pc.article_id WHERE ax.story_id=s.id) AS content_level FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id'
         if not query:
             results=self.rows(sql+' ORDER BY s.pinned DESC,coalesce(max(a.published),s.updated) DESC,s.id DESC LIMIT ? OFFSET ?',args+[limit,offset])
         else:
@@ -251,6 +287,7 @@ class Store:
             results=results[offset:offset+limit]
         for r in results:
             r['tags']=sorted(set(re.findall(r'"([^"]+)"',r['tags'] or '')));r['indicators']=sorted(set(re.findall(r'"([^"]+)"',r['indicators'] or '')))
+            r['content_level']=r.get('content_level') or 'L0'
         return results
     def story_total(self,q='',category='',status='',pinned=False):
         filters=self._filters(q,category,status,pinned)
@@ -262,8 +299,126 @@ class Store:
         story=self.rows('SELECT * FROM stories WHERE id=?',(sid,))
         if not story: raise ValueError('Story not found')
         r=story[0]; r['articles']=self.rows('SELECT a.*,s.name AS publisher,s.kind,s.reliability FROM articles a JOIN sources s ON s.id=a.source_id WHERE story_id=? ORDER BY coalesce(a.published,a.collected),a.id',(sid,));r['evidence']=self.rows('SELECT * FROM evidence WHERE story_id=? ORDER BY id',(sid,))
-        for a in r['articles']: a['entities']=json.loads(a['entities']);a['categories']=json.loads(a['categories'])
+        for a in r['articles']:
+            a['entities']=json.loads(a['entities']);a['categories']=json.loads(a['categories'])
+            a['contents']=self.contents(a['id']);a['documents']=self.documents(a['id'])
+            a['content_level']=best_level([c['content_level'] for c in a['contents']])
         return r
+    def _insert_content(self,c,article_id,record):
+        cur=c.execute('INSERT OR IGNORE INTO publication_content(article_id,content_type,content_format,content_level,text_content,origin_url,retrieved_at,content_hash,word_count,extractor_version,status,error_reason,is_truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(article_id,record.content_type,record.content_format,record.content_level,record.text_content,record.origin_url,record.retrieved_at,record.content_hash,record.word_count,record.extractor_version,record.status,record.error_reason,int(record.is_truncated),now()))
+        if cur.rowcount: return cur.lastrowid
+        row=c.execute('SELECT id FROM publication_content WHERE article_id=? AND content_type=? AND origin_url=? AND content_hash IS ?',(article_id,record.content_type,record.origin_url,record.content_hash)).fetchone()
+        return row[0] if row else None
+    def add_content(self,article_id,record):
+        if not isinstance(record,ContentRecord): raise TypeError('Expected ContentRecord')
+        record=replace(record,origin_url=canonical_url(record.origin_url))
+        with self.db() as c:
+            if not c.execute('SELECT 1 FROM articles WHERE id=?',(int(article_id),)).fetchone(): raise ValueError('Article not found')
+            return self._insert_content(c,int(article_id),record)
+    def add_document(self,article_id,record):
+        if not isinstance(record,DocumentRecord): raise TypeError('Expected DocumentRecord')
+        url=canonical_url(record.url)
+        with self.db() as c:
+            if not c.execute('SELECT 1 FROM articles WHERE id=?',(int(article_id),)).fetchone(): raise ValueError('Article not found')
+            c.execute('INSERT INTO publication_documents(article_id,url,title,mime_type,file_hash,file_size,page_count,retrieved_at,extraction_status,error_reason,local_path) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(article_id,url) DO UPDATE SET title=excluded.title,mime_type=excluded.mime_type,file_hash=excluded.file_hash,file_size=excluded.file_size,page_count=excluded.page_count,retrieved_at=excluded.retrieved_at,extraction_status=excluded.extraction_status,error_reason=excluded.error_reason,local_path=excluded.local_path',(int(article_id),url,record.title,record.mime_type,record.file_hash,record.file_size,record.page_count,record.retrieved_at,record.extraction_status,record.error_reason,record.local_path))
+            return c.execute('SELECT id FROM publication_documents WHERE article_id=? AND url=?',(int(article_id),url)).fetchone()[0]
+    def contents(self,article_id):
+        rows=self.rows("SELECT * FROM publication_content WHERE article_id=? ORDER BY CASE content_type WHEN 'snippet' THEN 1 WHEN 'summary' THEN 2 WHEN 'full_text' THEN 3 WHEN 'pdf' THEN 4 ELSE 5 END,id",(int(article_id),))
+        for row in rows: row['is_truncated']=bool(row['is_truncated'])
+        return rows
+    def documents(self,article_id):
+        return self.rows('SELECT * FROM publication_documents WHERE article_id=? ORDER BY id',(int(article_id),))
+    def article_content(self,article_id):
+        rows=self.rows('SELECT a.*,s.name AS publisher,s.kind,s.reliability FROM articles a JOIN sources s ON s.id=a.source_id WHERE a.id=?',(int(article_id),))
+        if not rows: raise ValueError('Article not found')
+        article=rows[0];article['entities']=json.loads(article['entities']);article['categories']=json.loads(article['categories'])
+        contents=self.contents(article_id);documents=self.documents(article_id)
+        return {'article':article,'content_level':best_level([x['content_level'] for x in contents]),'contents':contents,'documents':documents}
+    def create_extraction_job(self,story_ids=None,article_ids=None,force_refresh=False,include_pdf=True):
+        if (story_ids is None)==(article_ids is None): raise ValueError('Specify story_ids or article_ids')
+        with self.db() as c:
+            if story_ids is not None:
+                ids=[]
+                for value in story_ids:
+                    try: ids.append(int(value))
+                    except (TypeError,ValueError): raise ValueError('Invalid event identifier')
+                ids=list(dict.fromkeys(ids))
+                if not ids: raise ValueError('No events selected')
+                if len(ids)>200: raise ValueError('Maximum 200 events per extraction job')
+                marks=','.join('?'*len(ids))
+                found={row[0] for row in c.execute(f'SELECT id FROM stories WHERE id IN ({marks})',ids)}
+                if found!=set(ids): raise ValueError('Unknown event selected')
+                selected=[row[0] for row in c.execute(f'SELECT id FROM articles WHERE story_id IN ({marks}) ORDER BY id',ids).fetchall()]
+            else:
+                ids=[]
+                for value in article_ids:
+                    try: ids.append(int(value))
+                    except (TypeError,ValueError): raise ValueError('Invalid publication identifier')
+                ids=list(dict.fromkeys(ids))
+                if not ids: raise ValueError('No publications selected')
+                if len(ids)>500: raise ValueError('Maximum 500 publications per extraction job')
+                marks=','.join('?'*len(ids))
+                found={row[0] for row in c.execute(f'SELECT id FROM articles WHERE id IN ({marks})',ids)}
+                if found!=set(ids): raise ValueError('Unknown publication selected')
+                selected=sorted(ids)
+            if not selected: raise ValueError('No publications selected')
+            if len(selected)>500: raise ValueError('Maximum 500 publications per extraction job')
+            stamp=now()
+            job_id=c.execute('INSERT INTO extraction_jobs(created,state,force_refresh,include_pdf,total) VALUES(?,?,?,?,?)',(stamp,'pending',int(bool(force_refresh)),int(bool(include_pdf)),len(selected))).lastrowid
+            c.executemany('INSERT INTO extraction_job_items(job_id,article_id,status,updated) VALUES(?,?,?,?)',[(job_id,article_id,'pending',stamp) for article_id in selected])
+        return self.extraction_job(job_id)
+    def extraction_job(self,job_id):
+        rows=self.rows('SELECT * FROM extraction_jobs WHERE id=?',(int(job_id),))
+        if not rows: raise ValueError('Extraction job not found')
+        job=rows[0];job['job_id']=f'JOB-{job["id"]:06d}';job['force_refresh']=bool(job['force_refresh']);job['include_pdf']=bool(job['include_pdf'])
+        counts={row['status']:row['n'] for row in self.rows('SELECT status,count(*) AS n FROM extraction_job_items WHERE job_id=? GROUP BY status',(int(job_id),))}
+        job['progress']={'total':job['total'],'completed':counts.get('completed',0),'restricted':counts.get('restricted',0),'failed':counts.get('failed',0),'unsupported':counts.get('unsupported',0),'cancelled':counts.get('cancelled',0),'pending':counts.get('pending',0),'extracting':counts.get('extracting',0)}
+        job['items']=self.rows('SELECT i.article_id,i.status,i.reason,i.updated,a.title FROM extraction_job_items i JOIN articles a ON a.id=i.article_id WHERE i.job_id=? ORDER BY i.id',(int(job_id),))
+        return job
+    def job_state(self,job_id):
+        rows=self.rows('SELECT state FROM extraction_jobs WHERE id=?',(int(job_id),))
+        if not rows: raise ValueError('Extraction job not found')
+        return rows[0]['state']
+    def start_job(self,job_id):
+        with self.db() as c:
+            cur=c.execute("UPDATE extraction_jobs SET state='extracting',started=coalesce(started,?) WHERE id=? AND state='pending'",(now(),int(job_id)))
+            return bool(cur.rowcount)
+    def pending_items(self,job_id):
+        return self.rows("SELECT article_id FROM extraction_job_items WHERE job_id=? AND status='pending' ORDER BY id",(int(job_id),))
+    def job_item_started(self,job_id,article_id):
+        with self.db() as c:
+            cur=c.execute("UPDATE extraction_job_items SET status='extracting',updated=? WHERE job_id=? AND article_id=? AND status='pending'",(now(),int(job_id),int(article_id)))
+            return bool(cur.rowcount)
+    def job_item_finished(self,job_id,article_id,status,reason=''):
+        if status not in TERMINAL_STATUSES: raise ValueError('Invalid extraction outcome status')
+        with self.db() as c:
+            cur=c.execute("UPDATE extraction_job_items SET status=?,reason=?,updated=? WHERE job_id=? AND article_id=? AND status IN ('pending','extracting')",(status,str(reason or '')[:500],now(),int(job_id),int(article_id)))
+            return bool(cur.rowcount)
+    def finish_job(self,job_id):
+        with self.db() as c:
+            row=c.execute('SELECT state FROM extraction_jobs WHERE id=?',(int(job_id),)).fetchone()
+            if not row: return
+            stamp=now()
+            if row['state']=='cancelled':
+                c.execute("UPDATE extraction_job_items SET status='cancelled',reason='Job cancelled',updated=? WHERE job_id=? AND status='pending'",(stamp,int(job_id)))
+                c.execute('UPDATE extraction_jobs SET finished=coalesce(finished,?) WHERE id=?',(stamp,int(job_id)))
+            elif row['state']=='extracting':
+                c.execute("UPDATE extraction_jobs SET state='completed',finished=? WHERE id=?",(stamp,int(job_id)))
+    def cancel_job(self,job_id):
+        jid=int(job_id)
+        with self.db() as c:
+            row=c.execute('SELECT state FROM extraction_jobs WHERE id=?',(jid,)).fetchone()
+            if not row: raise ValueError('Extraction job not found')
+            if row['state'] not in ('completed','cancelled','failed'):
+                stamp=now()
+                c.execute("UPDATE extraction_jobs SET state='cancelled',finished=? WHERE id=?",(stamp,jid))
+                c.execute("UPDATE extraction_job_items SET status='cancelled',reason='Job cancelled',updated=? WHERE job_id=? AND status='pending'",(stamp,jid))
+        return self.extraction_job(jid)
+    def fail_job(self,job_id,error):
+        with self.db() as c:
+            stamp=now();message=str(error or 'Extraction job failed')[:500]
+            c.execute("UPDATE extraction_job_items SET status='failed',reason=?,updated=? WHERE job_id=? AND status IN ('pending','extracting')",(message,stamp,int(job_id)))
+            c.execute("UPDATE extraction_jobs SET state='failed',finished=?,error=? WHERE id=? AND state IN ('pending','extracting')",(stamp,message,int(job_id)))
     def update_story(self,sid,obj):
         status=obj.get('status','new')
         if status not in ('new','reading','reviewed','archived'): raise ValueError('Invalid status')
@@ -301,7 +456,7 @@ class Store:
 
 def export_story(story):
     out=[f'# {story["title"]}',f'Event ID: EVT-{story["id"]:06d}',f'Status: {story["status"]}',f'Demo: {bool(story["demo"])}','', '## Analyst notes',story['notes'] or '(None)','', '## Publications', 'Publication counts do not establish independent corroboration.']
-    for a in story['articles']: out += ['',f'- SRC-{a["source_id"]:06d} / PUB-{a["id"]:06d}: {a["publisher"]} — {a["title"]}',f'  URL: {a["url"]}',f'  Published: {a["published"] or "Unknown"}; collected: {a["collected"]}; reliability: {a["reliability"]}',f'  Candidate relationship: {a["reason"]}']
+    for a in story['articles']: out += ['',f'- SRC-{a["source_id"]:06d} / PUB-{a["id"]:06d}: {a["publisher"]} — {a["title"]}',f'  URL: {a["url"]}',f'  Published: {a["published"] or "Unknown"}; collected: {a["collected"]}; reliability: {a["reliability"]}',f'  Content level: {a.get("content_level","L0")}',f'  Associated documents: {len(a.get("documents",[]))}',f'  Candidate relationship: {a["reason"]}']
     out += ['', '## Evidence register']
     for e in story['evidence']: out += ['',f'- EVD-{e["id"]:06d}: {e["claim"]} ({e["assessment"]})',f'  Publication ID: {e["article_id"] or "Not specified"}',f'  Notes: {e["notes"]}']
     return '\n'.join(out)+'\n'

@@ -10,9 +10,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from core import Store, CATEGORIES, export_story, now
+from extraction.jobs import ExtractionRunner, parse_job_id
 
 STATIC=Path(__file__).with_name('static')
-def handler(store,port):
+def handler(store,port,extraction=None):
+    extraction=extraction or ExtractionRunner(store)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,fmt,*args): pass
         def send_payload(self,obj,status=200,extra=None):
@@ -53,6 +55,10 @@ def handler(store,port):
                     with store.db() as c:
                         metrics={name:c.execute(sql).fetchone()[0] for name,sql in {'events':'SELECT count(*) FROM stories','publications':'SELECT count(*) FROM articles','sources':'SELECT count(*) FROM sources WHERE enabled=1','unreviewed':"SELECT count(*) FROM stories WHERE status='new'",'demo':'SELECT count(*) FROM stories WHERE demo=1','feed_errors':'SELECT count(*) FROM sources WHERE enabled=1 AND error IS NOT NULL'}.items()}
                     self.send_payload({'metrics':metrics,'refresh':store.refresh_state,'categories':list(CATEGORIES)+['General']})
+                elif p.startswith('/api/article/') and p.endswith('/content'):
+                    parts=p.split('/'); self.send_payload(store.article_content(int(parts[3])))
+                elif p.startswith('/api/extraction/jobs/'):
+                    parts=p.split('/'); self.send_payload(store.extraction_job(parse_job_id(parts[4])))
                 elif p.startswith('/api/story/'):
                     parts=p.split('/');story=store.detail(int(parts[3]))
                     if len(parts)==5 and parts[4]=='export':self.send_bytes(export_story(story).encode(),'text/markdown; charset=utf-8',extra={'Content-Disposition':f'attachment; filename="EVT-{story["id"]:06d}.md"'})
@@ -82,6 +88,17 @@ def handler(store,port):
                     with store.db() as c:c.execute('INSERT INTO watches(name,query,priority,created) VALUES(?,?,?,?)',(name,query,priority,now()))
                 elif p.startswith('/api/watch/'):
                     with store.db() as c:c.execute('DELETE FROM watches WHERE id=?',(int(p.split('/')[3]),))
+                elif p=='/api/extraction/jobs':
+                    story_ids=o.get('story_ids')
+                    if not isinstance(story_ids,list):raise ValueError('story_ids must be a list')
+                    job=store.create_extraction_job(story_ids=story_ids,force_refresh=bool(o.get('force_refresh')),include_pdf=bool(o.get('include_pdf',True)))
+                    extraction.start(job['id']);self.send_payload(job,202);return
+                elif p.startswith('/api/extraction/jobs/') and p.endswith('/cancel'):
+                    parts=p.split('/');self.send_payload(store.cancel_job(parse_job_id(parts[4])));return
+                elif p.startswith('/api/article/') and p.endswith('/extract'):
+                    parts=p.split('/');aid=int(parts[3])
+                    job=store.create_extraction_job(article_ids=[aid],force_refresh=bool(o.get('force_refresh')),include_pdf=bool(o.get('include_pdf',True)))
+                    extraction.start(job['id']);self.send_payload(job,202);return
                 elif p.startswith('/api/story/'):
                     parts=p.split('/');sid=int(parts[3]);store.detail(sid)
                     if len(parts)==4:store.update_story(sid,o)
