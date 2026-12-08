@@ -46,7 +46,7 @@ body { margin: 0; background: var(--bg); color: var(--text); display: grid; grid
 .brand { display: flex; align-items: center; gap: 9px; padding: 0 9px 24px; }
 .brand strong { font-size: 17px; letter-spacing: -.35px; }
 .brand small, .sidebar-bottom small { display: block; color: var(--muted); font-size: 10px; letter-spacing: .65px; }
-.mark { display: block; flex: none; width: 30px; height: 30px; border-radius: 6px; }
+.mark { display: block; flex: none; width: 44px; height: 44px; border-radius: 8px; }
 .nav { display: block; width: 100%; text-align: left; padding: 9px 11px; border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: var(--radius); margin-bottom: 3px; }
 .nav.active { background: var(--panel); border-color: var(--line); color: var(--accent); font-weight: 650; }
 .nav:hover { background: var(--panel2); color: var(--text); }
