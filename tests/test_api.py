@@ -22,11 +22,17 @@ class TestAPI(unittest.TestCase):
     def post(self,path,data):return json.loads(self.request(path,data)[0])
     def test_complete_workflow(self):
         self.assertIn(b'SignalDesk CTI',self.request('/')[0]); self.assertIn(b'openDetail',self.request('/app.js')[0]);self.assertEqual(self.get('/api/status')['metrics']['events'],3)
+        icon,headers=self.request('/icon.png');self.assertEqual(headers['Content-Type'],'image/png');self.assertTrue(icon.startswith(b'\x89PNG'))
         results=self.get('/api/stories?q=CVE-2099-1234');self.assertEqual(len(results),1);sid=results[0]['id'];detail=self.get(f'/api/story/{sid}');self.assertEqual(len(detail['articles']),2)
         self.post(f'/api/story/{sid}',{'notes':'Analyst note','pinned':True,'status':'reading'});self.post(f'/api/story/{sid}/evidence',{'claim':'Example claim','article_id':detail['articles'][0]['id'],'assessment':'Unverified'});self.assertEqual(len(self.get('/api/stories?pinned=1')),1);self.assertEqual(self.get(f'/api/story/{sid}')['notes'],'Analyst note');self.assertIn(b'Example claim',self.request(f'/api/story/{sid}/export')[0])
         self.post('/api/watches',{'name':'Energy','query':'energy ransomware','priority':'High'});self.assertEqual(self.get('/api/watches')[0]['matches'],1)
         self.post('/api/sources',{'name':'Example Research','url':'https://example.com/feed','kind':'Other','reliability':'F'});s=next(x for x in self.get('/api/sources') if x['name']=='Example Research');self.post(f'/api/source/{s["id"]}',{'reliability':'B','notes':'Reviewed','enabled':False});self.assertIn(b'Example Research',self.request('/api/export/sources')[0]); self.assertEqual(next(x for x in self.get('/api/sources') if x['id']==s['id'])['reliability'],'B')
         with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/demo',{},headers={'Origin':'https://example.org'});self.assertEqual(e.exception.code,403)
+
+    def test_pagination_total_and_errors(self):
+        body,headers=self.request('/api/stories?limit=2');self.assertEqual(len(json.loads(body)),2);self.assertEqual(headers['X-Total-Count'],'3')
+        body,headers=self.request('/api/stories?limit=2&offset=2');self.assertEqual(len(json.loads(body)),1)
+        with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/stories?limit=abc');self.assertEqual(e.exception.code,400)
 
     def test_refresh_mocked_feed(self):
         import time

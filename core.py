@@ -115,10 +115,26 @@ def parse_feed(data,base):
         yield {'title':title,'url':url,'text':body,'published':parsed_date(date),'guid':guid}
 
 def tokens(text): return set(re.findall(r'[a-z0-9][a-z0-9_.-]{2,}',text.lower()))-STOP
-def extract(text):
-    return sorted(set(x.upper() for x in re.findall(r'\b(?:CVE-\d{4}-\d{4,}|(?:T\d{4}(?:\.\d{3})?|G\d{4}|S\d{4}|TA\d{4}))\b',text,re.I)))
+IDENT=re.compile(r'\b(?:CVE-\d{4}-\d{4,}|(?:T\d{4}(?:\.\d{3})?|G\d{4}|S\d{4}|TA\d{4}))\b',re.I)
+def extract(text): return sorted(set(x.upper() for x in IDENT.findall(text)))
+QUERY_STOP=set('a an and are as at be been but by for from has have if in into is it its not of on or that the their them then there these this to was were what when where which who will with'.split())
+def search_query(q):
+    terms=[x.upper() for x in extract(q)]
+    rest=IDENT.sub(' ',q)
+    for t in re.findall(r'[\w-]+',rest):
+        t=t.strip('-')
+        if len(t)<2 or t.lower() in QUERY_STOP: continue
+        terms.append(t)
+    parts=['"'+t+'"*' if re.fullmatch(r'[a-z]{5,}',t) else '"'+t+'"' for t in dict.fromkeys(x.lower() for x in terms)]
+    return ' AND '.join(parts)
 def categories(text):
-    t=text.lower(); return [name for name,words in CATEGORIES.items() if any(w in t for w in words)] or ['General']
+    t=re.sub(r'\s+',' ',text.lower().replace('-',' ')); found=[]
+    for name,words in CATEGORIES.items():
+        for w in words:
+            if w=='cve-':
+                if extract(text): found.append(name); break
+            elif re.search(r'(?<![a-z0-9])'+re.escape(w.replace('-',' '))+r'(?![a-z0-9])',t): found.append(name); break
+    return found or ['General']
 def fingerprint(title,text): return hashlib.sha256((re.sub(r'\W+',' ',title.lower()).strip()+'\n'+re.sub(r'\W+',' ',text.lower())[:10000]).encode()).hexdigest()
 def similarity(a,b):
     x,y=tokens(a),tokens(b); shared=x&y
@@ -133,6 +149,7 @@ CREATE INDEX IF NOT EXISTS stories_updated ON stories(updated DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(title,body,entities,categories,content='articles',content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS article_insert AFTER INSERT ON articles BEGIN INSERT INTO articles_fts(rowid,title,body,entities,categories) VALUES(new.id,new.title,new.body,new.entities,new.categories); END;
 CREATE TRIGGER IF NOT EXISTS article_delete AFTER DELETE ON articles BEGIN INSERT INTO articles_fts(articles_fts,rowid,title,body,entities,categories) VALUES('delete',old.id,old.title,old.body,old.entities,old.categories); END;
+CREATE TRIGGER IF NOT EXISTS article_update AFTER UPDATE ON articles BEGIN INSERT INTO articles_fts(articles_fts,rowid,title,body,entities,categories) VALUES('delete',old.id,old.title,old.body,old.entities,old.categories); INSERT INTO articles_fts(rowid,title,body,entities,categories) VALUES(new.id,new.title,new.body,new.entities,new.categories); END;
 CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'Medium', created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
 '''
@@ -199,21 +216,48 @@ class Store:
                     with self.db() as c: c.execute('UPDATE sources SET last_attempt=?,error=? WHERE id=?',(now(),str(e)[:350],s['id']))
         finally:
             self.refresh_state={'running':False,'message':f'Collection complete: {total} new publications, {failed} failed feeds'}; self.refresh_lock.release()
-    def stories(self,q='',category='',status='',pinned=False):
-        args=[]; clauses=[]
+    def _filters(self,q,category,status,pinned):
+        args=[]; clauses=[]; query=''
         if q.strip():
-            terms=re.findall(r'[\w-]+',q)[:20]
-            if terms:
-                query=' AND '.join('"'+t.replace('"','')+'"' for t in terms)
-                clauses.append('s.id IN (SELECT a.story_id FROM articles a JOIN articles_fts f ON a.id=f.rowid WHERE articles_fts MATCH ?)');args.append(query)
-        if category: clauses.append('s.id IN (SELECT story_id FROM articles WHERE categories LIKE ?)');args.append('%"'+category+'"%')
-        if status: clauses.append('s.status=?');args.append(status)
+            query=search_query(q)
+            if not query: return None
+            clauses.append('s.id IN (SELECT a.story_id FROM articles a JOIN articles_fts f ON a.id=f.rowid WHERE articles_fts MATCH ?)');args.append(query)
+        if category:
+            name=next((n for n in list(CATEGORIES)+['General'] if n.lower()==category.strip().lower()),None)
+            if not name: raise ValueError('Invalid category')
+            clauses.append('s.id IN (SELECT story_id FROM articles WHERE categories LIKE ?)');args.append('%"'+name+'"%')
+        if status:
+            if status not in ('new','reading','reviewed','archived'): raise ValueError('Invalid status')
+            clauses.append('s.status=?');args.append(status)
         if pinned: clauses.append('s.pinned=1')
+        return clauses,args,query
+    def stories(self,q='',category='',status='',pinned=False,limit=250,offset=0):
+        filters=self._filters(q,category,status,pinned)
+        if filters is None: return []
+        clauses,args,query=filters
+        limit=max(1,min(int(limit),250));offset=max(0,int(offset))
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
-        results=self.rows('SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id ORDER BY s.pinned DESC,coalesce(max(a.published),s.updated) DESC LIMIT 250',args)
+        sql='SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id'
+        if not query:
+            results=self.rows(sql+' ORDER BY s.pinned DESC,coalesce(max(a.published),s.updated) DESC,s.id DESC LIMIT ? OFFSET ?',args+[limit,offset])
+        else:
+            best={}
+            for r in self.rows('SELECT a.story_id,bm25(articles_fts) AS rank FROM articles_fts JOIN articles a ON a.id=articles_fts.rowid WHERE articles_fts MATCH ?',[query]):
+                if r['story_id'] not in best or r['rank']<best[r['story_id']]:best[r['story_id']]=r['rank']
+            results=self.rows(sql,args)
+            results.sort(key=lambda r:r['id'])
+            results.sort(key=lambda r:r['latest_publication'] or r['updated'] or '',reverse=True)
+            results.sort(key=lambda r:(0 if r['pinned'] else 1,best.get(r['id'],float('inf'))))
+            results=results[offset:offset+limit]
         for r in results:
             r['tags']=sorted(set(re.findall(r'"([^"]+)"',r['tags'] or '')));r['indicators']=sorted(set(re.findall(r'"([^"]+)"',r['indicators'] or '')))
         return results
+    def story_total(self,q='',category='',status='',pinned=False):
+        filters=self._filters(q,category,status,pinned)
+        if filters is None: return 0
+        clauses,args,_=filters
+        where=' WHERE '+' AND '.join(clauses) if clauses else ''
+        return self.rows('SELECT count(DISTINCT s.id) AS n FROM stories s JOIN articles a ON s.id=a.story_id'+where,args)[0]['n']
     def detail(self,sid):
         story=self.rows('SELECT * FROM stories WHERE id=?',(sid,))
         if not story: raise ValueError('Story not found')
@@ -245,6 +289,15 @@ class Store:
         scenarios=[(0,'Demo: fictional CVE-2099-1234 affects test gateway','Fictional demonstration of source comparison. Advisory notes patch available.','gateway'),(1,'Demo: fictional CVE-2099-1234 affects test gateway','Fictional research adds a distinct observation. No real vulnerability is asserted.','gateway-research'),(2,'Demo: phishing fraud targets fictional payment team','Fictional example of payment fraud and credential theft.','phishing'),(0,'Demo: energy sector ransomware tabletop exercise','Fictional training scenario for energy sector continuity risk.','energy')]
         for n,title,body,slug in scenarios:
             sid=self.rows('SELECT id FROM sources WHERE url=?',(demo_sources[n][1],))[0]['id'];self.ingest(sid,[{'title':title,'url':'https://example.invalid/'+slug,'text':body,'published':now()}],True)
+    def recategorize(self):
+        changed=0
+        with self.db() as c:
+            rows=c.execute('SELECT id,title,body,categories FROM articles').fetchall()
+            for r in rows:
+                cats=categories(r['title']+' '+r['body'])
+                if cats!=json.loads(r['categories']):
+                    c.execute('UPDATE articles SET categories=? WHERE id=?',(json.dumps(cats),r['id'])); changed+=1
+        return changed
 
 def export_story(story):
     out=[f'# {story["title"]}',f'Event ID: EVT-{story["id"]:06d}',f'Status: {story["status"]}',f'Demo: {bool(story["demo"])}','', '## Analyst notes',story['notes'] or '(None)','', '## Publications', 'Publication counts do not establish independent corroboration.']

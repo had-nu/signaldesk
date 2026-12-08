@@ -15,8 +15,8 @@ STATIC=Path(__file__).with_name('static')
 def handler(store,port):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,fmt,*args): pass
-        def send_payload(self,obj,status=200):
-            self.send_bytes(json.dumps(obj,ensure_ascii=False).encode(),'application/json; charset=utf-8',status)
+        def send_payload(self,obj,status=200,extra=None):
+            self.send_bytes(json.dumps(obj,ensure_ascii=False).encode(),'application/json; charset=utf-8',status,extra)
         def send_bytes(self,data,ctype,status=200,extra=None):
             self.send_response(status); self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(data)))
             self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Cache-Control','no-store')
@@ -39,13 +39,15 @@ def handler(store,port):
         def do_GET(self):
             try:
                 self.authorised(); u=urllib.parse.urlsplit(self.path); p=u.path; q={k:v[0] for k,v in urllib.parse.parse_qs(u.query).items()}
-                if p in ('/','/app.js','/style.css'):
-                    f=STATIC/({'/':'index.html'}.get(p,p[1:]));self.send_bytes(f.read_bytes(),(mimetypes.guess_type(f)[0] or 'text/plain')+'; charset=utf-8');return
-                if p=='/api/stories': self.send_payload(store.stories(q.get('q',''),q.get('category',''),q.get('status',''),q.get('pinned')=='1'))
+                if p in ('/','/app.js','/style.css','/icon.png'):
+                    f=STATIC/({'/':'index.html'}.get(p,p[1:]));ctype=mimetypes.guess_type(f)[0] or 'text/plain';self.send_bytes(f.read_bytes(),ctype+('; charset=utf-8' if ctype.startswith('text/') else ''));return
+                if p=='/api/stories':
+                    args=(q.get('q',''),q.get('category',''),q.get('status',''),q.get('pinned')=='1')
+                    self.send_payload(store.stories(*args,limit=int(q.get('limit',250)),offset=int(q.get('offset',0))),extra={'X-Total-Count':str(store.story_total(*args))})
                 elif p=='/api/sources': self.send_payload(store.rows('SELECT id,name,url,kind,reliability,notes,enabled,last_attempt,last_success,error,(SELECT count(*) FROM articles a WHERE a.source_id=s.id) AS articles FROM sources s ORDER BY name'))
                 elif p=='/api/watches':
                     rows=store.rows('SELECT * FROM watches ORDER BY id DESC')
-                    for r in rows:r['matches']=len(store.stories(r['query']))
+                    for r in rows:r['matches']=store.story_total(r['query'])
                     self.send_payload(rows)
                 elif p=='/api/status':
                     with store.db() as c:
@@ -93,9 +95,10 @@ def handler(store,port):
     return Handler
 
 def main():
-    p=argparse.ArgumentParser(description='SignalDesk CTI — private local research desk');p.add_argument('--port',type=int,default=8765);p.add_argument('--data',default=str(Path.home()/'.signaldesk'/'signaldesk.db'));p.add_argument('--interval',type=int,default=60,help='Refresh interval in minutes; 0 disables scheduled collection');p.add_argument('--demo',action='store_true');p.add_argument('--no-default-sources',action='store_true');args=p.parse_args()
+    p=argparse.ArgumentParser(description='SignalDesk CTI — private local research desk');p.add_argument('--port',type=int,default=8765);p.add_argument('--data',default=str(Path.home()/'.signaldesk'/'signaldesk.db'));p.add_argument('--interval',type=int,default=60,help='Refresh interval in minutes; 0 disables scheduled collection');p.add_argument('--demo',action='store_true');p.add_argument('--no-default-sources',action='store_true');p.add_argument('--recategorize',action='store_true',help='Re-evaluate category tags for existing publications and exit');args=p.parse_args()
     path=Path(args.data).expanduser().resolve();path.parent.mkdir(parents=True,exist_ok=True);store=Store(path)
     if not args.no_default_sources:store.seed_sources()
+    if args.recategorize:print(f'Re-categorised {store.recategorize()} publications');return
     if args.demo:store.demo()
     if args.interval>0:
         def loop():

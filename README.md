@@ -1,7 +1,7 @@
 # SignalDesk CTI
 
 <p align="center">
-  <img src="static/icon.webp" alt="SignalDesk CTI radar icon" width="66" height="66">
+  <img src="static/icon.png" alt="SignalDesk CTI radar icon" width="66" height="66">
 </p>
 
 Local-first research desk for personal cyber threat intelligence. Independent implementation — no Pharos code, assets, interface, or proprietary license reused.
@@ -34,10 +34,10 @@ The demo consists exclusively of clearly marked fictional records (including fic
 ## Workflow
 
 1. **Source register:** add public RSS/Atom/JSON Feed URLs; specify type, reliability (Admiralty A–F) and notes. Inspect health and disable irrelevant or failing sources. `F` means reliability cannot yet be assessed. Export a CSV.
-2. **Overview:** collect items and search their titles, excerpts, categories and explicit identifiers. Filter by category and analyst review status. Results show up to 250 events, most recent first (pinned events first).
+2. **Overview:** collect items and search their titles, excerpts, categories and explicit identifiers. Filter by category and analyst review status. Results load 50 at a time, most relevant first when a search is active (pinned events first), with a Load more control. The total match count is shown. Search ignores common English words and matches plain words of five or more letters by prefix, so "attack" also finds "attacks". Identifiers such as `CVE-2024-1234` and `T1566.001` are matched exactly. All other terms must occur in the same publication. Analyst notes and evidence claims are not searched. Boolean operators and negation are not supported.
 3. **Inspect:** open an event to compare original publications, dates, source ratings and association reasons. Original links remain available. Separate an incorrectly grouped publication (unless evidence is already linked to it).
 4. **Research queue:** pin events, add analytical notes/hypotheses, and change review status. The notes are saved only when you press Save notes.
-5. **Watchlists & PIRs:** persist a keyword query and priority. Open matching events on demand. Search currently uses AND matching of terms within the same publication; there are no background notifications.
+5. **Watchlists & PIRs:** persist a keyword query and priority. Open matching events on demand. Search uses the same rules as Overview, including AND matching of terms within the same publication; there are no background notifications.
 6. **Evidence register:** associate a claim with a publication and manually evaluate its credibility, recording corroboration, contradictions or uncertainty. This is not an automated assessment. Export an event's notes, sources, timestamps and evidence as Markdown.
 
 ## Design
@@ -50,12 +50,12 @@ Python standard-library HTTP server (loopback only), SQLite with full-text searc
 - Exact content hashes and identical URLs across sources are grouped, with individual publication provenance retained.
 - Candidate groups also use title-token Jaccard similarity over a 10-day window, with a boost when both publications explicitly mention the same CVE. A minimum shared-token count and score are required. The 500 most recent matching candidates are compared.
 - Group membership is provisional, not proof that publications describe the same event. A repeated CVE alone is insufficient. Human review and manual separation are supported. A common source may syndicate several publications: source count is not independent corroboration.
-- Tags are heuristic keyword categories; extracted CVE and ATT&CK-shaped identifiers are textual mentions, not validated MITRE mappings. The demo uses fictional identifiers.
+- Tags are heuristic word-boundary keyword categories; extracted CVE and ATT&CK-shaped identifiers are textual mentions, not validated MITRE mappings. The demo uses fictional identifiers. Existing records keep the categories assigned at collection time; run `python3 -m signaldesk --recategorize` after an update changes the category rules.
 - The initial release does not generate summaries with an LLM, automatically infer threat actor attribution, or apply source credibility automatically.
 
 ### Implementation limits
 
-The source list is a small starting set, not a comprehensive CTI catalogue. Actual feed accessibility depends on the publisher and your network; collection failures are visible. RSS updates to previously imported URLs are not version-tracked in this release. Article text is limited to 30,000 characters per item, feed responses to 4 MiB and 500 entries; stored text is not a forensic image. Clustering uses a bounded heuristic and can produce false merges or missed matches. The app is single-user and intended only for trusted local operation. It checks local Host/Origin, rejects non-public feed destinations and rechecks redirects, sanitises displayed content, and does not execute feed HTML. These safeguards are not a substitute for a security audit; do not expose the server to other networks, and only add sources you trust. DNS checks are not a guarantee against DNS rebinding. No LLM is connected in v0.1.
+The source list is a small starting set, not a comprehensive CTI catalogue. Actual feed accessibility depends on the publisher and your network; collection failures are visible. RSS updates to previously imported URLs are not version-tracked in this release. Article text is limited to 30,000 characters per item, feed responses to 4 MiB and 500 entries; stored text is not a forensic image. Search is keyword-based and ranks matches by relevance (SQLite bm25); results are paginated 50 at a time. Clustering uses a bounded heuristic and can produce false merges or missed matches. The app is single-user and intended only for trusted local operation. It checks local Host/Origin, rejects non-public feed destinations and rechecks redirects, sanitises displayed content, and does not execute feed HTML. These safeguards are not a substitute for a security audit; do not expose the server to other networks, and only add sources you trust. DNS checks are not a guarantee against DNS rebinding. No LLM is connected in v0.1.
 
 ## Next iterations
 
