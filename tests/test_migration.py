@@ -1,0 +1,75 @@
+import hashlib
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from core import SCHEMA, Store
+
+
+class TestMigration(unittest.TestCase):
+    def test_legacy_database_is_migrated_without_data_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'legacy.db'
+            body = 'Legacy feed body about zebra.'
+            with sqlite3.connect(path) as connection:
+                connection.executescript(SCHEMA)
+                connection.execute("INSERT INTO sources(id,name,url,kind) VALUES(1,'Legacy','https://example.com/feed','Media')")
+                connection.execute("INSERT INTO stories(id,title,created,updated) VALUES(7,'Legacy event','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+                connection.execute("INSERT INTO articles(id,source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason) VALUES(9,1,7,'Legacy article','https://example.com/a',?,?,?,?,?,?,?)", (body, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'legacy-hash', '[]', '["General"]', 'New candidate'))
+
+            store = Store(path)
+            with store.db() as connection:
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 1)
+                self.assertEqual(connection.execute('SELECT count(*) FROM articles').fetchone()[0], 1)
+                row = connection.execute('SELECT * FROM publication_content WHERE article_id=9').fetchone()
+                self.assertEqual(row['content_type'], 'snippet')
+                self.assertEqual(row['content_level'], 'L1')
+                self.assertEqual(row['status'], 'completed')
+                self.assertEqual(row['text_content'], body)
+                self.assertEqual(row['content_hash'], hashlib.sha256(body.encode()).hexdigest())
+                self.assertEqual(row['word_count'], 5)
+                self.assertEqual(row['extractor_version'], 'legacy-feed-v0')
+            self.assertEqual(store.stories('zebra')[0]['id'], 7)
+
+            # The migration must be safe to execute repeatedly.
+            second = Store(path)
+            with second.db() as connection:
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 1)
+                self.assertEqual(connection.execute('SELECT count(*) FROM publication_content').fetchone()[0], 1)
+
+    def test_new_ingestion_creates_feed_snippet_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / 'new.db')
+            source = store.add_source({'name': 'A', 'url': 'https://example.com/feed', 'reliability': 'B'})
+            store.ingest(source, [{'title': 'New article', 'url': 'https://example.com/new', 'text': 'Feed body', 'published': None}])
+            article = store.detail(store.stories()[0]['id'])['articles'][0]
+            self.assertEqual(article['content_level'], 'L1')
+            self.assertEqual(article['contents'][0]['content_type'], 'snippet')
+            self.assertEqual(article['contents'][0]['content_format'], 'feed')
+            self.assertEqual(article['contents'][0]['extractor_version'], 'feed-v1')
+
+    def test_content_and_documents_are_validated_and_deduplicated(self):
+        from extraction.models import ContentRecord, DocumentRecord
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / 'content.db')
+            source = store.add_source({'name': 'A', 'url': 'https://example.com/feed', 'reliability': 'B'})
+            store.ingest(source, [{'title': 'New article', 'url': 'https://example.com/new', 'text': 'Feed body', 'published': None}])
+            article_id = store.detail(store.stories()[0]['id'])['articles'][0]['id']
+            record = ContentRecord('summary', 'html', 'L2', 'Publisher summary', 'https://example.com/new')
+            first = store.add_content(article_id, record)
+            second = store.add_content(article_id, record)
+            self.assertEqual(first, second)
+            self.assertEqual(store.article_content(article_id)['content_level'], 'L2')
+            with self.assertRaises(ValueError):
+                store.add_content(article_id, ContentRecord('bogus', 'feed', 'L1', 'x', 'https://example.com/new'))
+
+            document = DocumentRecord('https://example.com/report.pdf', title='Report', mime_type='application/pdf', file_hash='a' * 64, file_size=10, page_count=2, extraction_status='completed')
+            doc_id = store.add_document(article_id, document)
+            self.assertEqual(store.add_document(article_id, document), doc_id)
+            self.assertEqual(store.article_content(article_id)['documents'][0]['title'], 'Report')
+            with self.assertRaises(ValueError):
+                store.add_document(article_id, DocumentRecord('https://example.com/report.pdf', file_hash='not-a-hash'))
+
+
+if __name__ == '__main__':
+    unittest.main()
