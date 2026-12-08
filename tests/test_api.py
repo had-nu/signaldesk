@@ -7,8 +7,8 @@ import urllib.error
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
-from signaldesk.core import Store
-from signaldesk.__main__ import handler
+from core import Store
+from signaldesk import handler
 
 class TestAPI(unittest.TestCase):
     def setUp(self):
@@ -32,7 +32,7 @@ class TestAPI(unittest.TestCase):
         import time
         self.post('/api/sources',{'name':'Fixture','url':'https://example.com/feed','kind':'Test','reliability':'F'})
         fixture=b'<rss><channel><item><title>Test refresh: supply chain update</title><link>https://example.com/fresh</link><description>Fixture only</description></item></channel></rss>'
-        with patch('signaldesk.core.fetch',return_value=(fixture,'test','')):
+        with patch('core.fetch',return_value=(fixture,'test','')):
             self.assertTrue(self.post('/api/refresh',{})['started'])
             for _ in range(40):
                 if not self.get('/api/status')['refresh']['running']:break

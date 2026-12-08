@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from signaldesk.core import Store, parse_feed, canonical_url, validate_public, extract, now, export_story
+from core import Store, parse_feed, canonical_url, validate_public, extract, now, export_story
 
 RSS=b'''<rss version="2.0"><channel><title>Test</title><item><title>Fictional gateway vulnerability CVE-2099-1234</title><link>https://example.com/post?utm_source=rss</link><description><![CDATA[<p>Test excerpt</p><script>not executable</script>]]></description><pubDate>Tue, 08 Dec 2026 10:30:00 GMT</pubDate></item></channel></rss>'''
 ATOM=b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Fictional test</title><link href="https://example.com/atom"/><updated>2026-12-08T09:00:00Z</updated><summary>Excerpt</summary></entry></feed>'''

@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from .core import Store, CATEGORIES, export_story, now
+from core import Store, CATEGORIES, export_story, now
 
 STATIC=Path(__file__).with_name('static')
 def handler(store,port):

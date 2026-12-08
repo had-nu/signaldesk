@@ -1,5 +1,9 @@
 # SignalDesk CTI
 
+<p align="center">
+  <img src="static/icon.webp" alt="SignalDesk CTI radar icon" width="66" height="66">
+</p>
+
 Local-first research desk for personal cyber threat intelligence. Independent implementation — no Pharos code, assets, interface, or proprietary license reused.
 
 ## Interface (v0.1.1)
@@ -11,7 +15,7 @@ Muted neutral colours, restrained sage accents, a compact sidebar and a responsi
 Requirements: Python 3.10+ with SQLite FTS5 (normally included), internet access for live feed collection, and a browser. No pip packages, containers, API keys or external AI service required.
 
 ```bash
-cd signaldesk_cti
+cd signaldesk
 python3 -m signaldesk
 ```
 
