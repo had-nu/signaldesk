@@ -1,0 +1,42 @@
+import json
+import tempfile
+import threading
+import unittest
+import urllib.request
+import urllib.error
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+from signaldesk.core import Store
+from signaldesk.__main__ import handler
+
+class TestAPI(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'db.sqlite');self.store.demo()
+        self.server=ThreadingHTTPServer(('127.0.0.1',0),None);self.port=self.server.server_address[1];self.server.RequestHandlerClass=handler(self.store,self.port);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.base=f'http://127.0.0.1:{self.port}'
+    def tearDown(self):self.server.shutdown();self.server.server_close();self.thread.join();self.tmp.cleanup()
+    def request(self,path,data=None,headers=None):
+        req=urllib.request.Request(self.base+path,data=json.dumps(data).encode() if data is not None else None,headers=({'Content-Type':'application/json'} if data is not None else {}) | (headers or {}))
+        with urllib.request.urlopen(req,timeout=5) as resp:return resp.read(),resp.headers
+    def get(self,path):return json.loads(self.request(path)[0])
+    def post(self,path,data):return json.loads(self.request(path,data)[0])
+    def test_complete_workflow(self):
+        self.assertIn(b'SignalDesk CTI',self.request('/')[0]); self.assertIn(b'openDetail',self.request('/app.js')[0]);self.assertEqual(self.get('/api/status')['metrics']['events'],3)
+        results=self.get('/api/stories?q=CVE-2099-1234');self.assertEqual(len(results),1);sid=results[0]['id'];detail=self.get(f'/api/story/{sid}');self.assertEqual(len(detail['articles']),2)
+        self.post(f'/api/story/{sid}',{'notes':'Analyst note','pinned':True,'status':'reading'});self.post(f'/api/story/{sid}/evidence',{'claim':'Example claim','article_id':detail['articles'][0]['id'],'assessment':'Unverified'});self.assertEqual(len(self.get('/api/stories?pinned=1')),1);self.assertEqual(self.get(f'/api/story/{sid}')['notes'],'Analyst note');self.assertIn(b'Example claim',self.request(f'/api/story/{sid}/export')[0])
+        self.post('/api/watches',{'name':'Energy','query':'energy ransomware','priority':'High'});self.assertEqual(self.get('/api/watches')[0]['matches'],1)
+        self.post('/api/sources',{'name':'Example Research','url':'https://example.com/feed','kind':'Other','reliability':'F'});s=next(x for x in self.get('/api/sources') if x['name']=='Example Research');self.post(f'/api/source/{s["id"]}',{'reliability':'B','notes':'Reviewed','enabled':False});self.assertIn(b'Example Research',self.request('/api/export/sources')[0]); self.assertEqual(next(x for x in self.get('/api/sources') if x['id']==s['id'])['reliability'],'B')
+        with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/demo',{},headers={'Origin':'https://example.org'});self.assertEqual(e.exception.code,403)
+
+    def test_refresh_mocked_feed(self):
+        import time
+        self.post('/api/sources',{'name':'Fixture','url':'https://example.com/feed','kind':'Test','reliability':'F'})
+        fixture=b'<rss><channel><item><title>Test refresh: supply chain update</title><link>https://example.com/fresh</link><description>Fixture only</description></item></channel></rss>'
+        with patch('signaldesk.core.fetch',return_value=(fixture,'test','')):
+            self.assertTrue(self.post('/api/refresh',{})['started'])
+            for _ in range(40):
+                if not self.get('/api/status')['refresh']['running']:break
+                time.sleep(.05)
+            self.assertEqual(len(self.get('/api/stories?q=supply+chain')),1);s=next(x for x in self.get('/api/sources') if x['name']=='Fixture');self.assertTrue(s['last_success']);self.assertIsNone(s['error'])
+
+if __name__=='__main__':unittest.main()

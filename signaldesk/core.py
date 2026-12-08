@@ -1,0 +1,254 @@
+"""Local storage, safe RSS ingestion and explainable candidate clustering."""
+import contextlib
+import datetime as dt
+import hashlib
+import html
+import ipaddress
+import json
+import re
+import socket
+import sqlite3
+import ssl
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+
+UTC = dt.timezone.utc
+MAX_BYTES = 4 * 1024 * 1024
+STOP = set('a an and are as at be been by for from has have how in into is it its new of on or that the their them this to was were what when which who will with your you said says security cyber cybersecurity report reports update updates vulnerability attack attacks'.split())
+SOURCES = [
+    ('CISA Advisories','https://www.cisa.gov/cybersecurity-advisories/all.xml','Government / CERT'),
+    ('Microsoft MSRC','https://api.msrc.microsoft.com/update-guide/rss','Vendor'),
+    ('KrebsOnSecurity','https://krebsonsecurity.com/feed/','Independent research'),
+    ('BleepingComputer','https://www.bleepingcomputer.com/feed/','Media'),
+]
+CATEGORIES = {'Vulnerability':['cve-','vulnerability','patch','zero-day','exploited'], 'Ransomware':['ransomware','extortion'], 'FinCrime':['financial crime','fraud','money laundering','payment fraud','scam','business email compromise'], 'Geopolitics':['geopolitic','sanctions','state-sponsored','espionage','nation-state'], 'Identity':['phishing','credential','identity','mfa','account takeover'], 'Energy':['energy','electricity','power grid','oil and gas','renewable'], 'Regulation':['regulation','dora','nis2','compliance','cyber resilience'], 'Supply Chain':['supply chain','dependency','third-party','software package']}
+
+def now(): return dt.datetime.now(UTC).isoformat(timespec='seconds')
+
+class TextParser(HTMLParser):
+    def __init__(self): super().__init__(convert_charrefs=True); self.parts=[]; self.hidden=0
+    def handle_starttag(self,tag,attrs):
+        if tag in ('script','style'): self.hidden += 1
+        if tag in ('p','br','div','li','h1','h2','h3'): self.parts.append(' ')
+    def handle_endtag(self,tag):
+        if tag in ('script','style') and self.hidden: self.hidden-=1
+        if tag in ('p','div','li'): self.parts.append(' ')
+    def handle_data(self,data):
+        if not self.hidden: self.parts.append(data)
+
+def clean(value):
+    p=TextParser(); p.feed(value or ''); return re.sub(r'\s+', ' ', html.unescape(''.join(p.parts))).strip()
+
+def canonical_url(url):
+    p=urllib.parse.urlsplit(url.strip())
+    if p.scheme.lower() not in ('http','https') or not p.hostname or p.username or p.password: raise ValueError('Expected a public HTTP(S) URL')
+    q=urllib.parse.parse_qsl(p.query,keep_blank_values=True)
+    q=[(k,v) for k,v in q if not k.lower().startswith('utm_') and k.lower() not in {'fbclid','gclid','mc_cid','mc_eid'}]
+    return urllib.parse.urlunsplit((p.scheme.lower(),p.netloc.lower(),p.path or '/',urllib.parse.urlencode(sorted(q)), ''))
+
+def validate_public(url):
+    p=urllib.parse.urlsplit(canonical_url(url))
+    if p.port not in (None,80,443): raise ValueError('Feed ports must be 80 or 443')
+    for addr in socket.getaddrinfo(p.hostname,p.port or (443 if p.scheme=='https' else 80),type=socket.SOCK_STREAM):
+        if not ipaddress.ip_address(addr[4][0]).is_global: raise ValueError('Private and non-public feed destinations are blocked')
+    return url
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        validate_public(newurl)
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+def fetch(url,etag='',modified=''):
+    validate_public(url)
+    headers={'User-Agent':'SignalDesk-CTI/0.1 (personal RSS reader)','Accept':'application/rss+xml, application/atom+xml, application/xml, text/xml, application/feed+json, application/json, */*;q=0.2'}
+    if etag: headers['If-None-Match']=etag
+    if modified: headers['If-Modified-Since']=modified
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),SafeRedirect(),urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(urllib.request.Request(url,headers=headers),timeout=15) as res:
+            data=res.read(MAX_BYTES+1)
+            if len(data)>MAX_BYTES: raise ValueError('Feed exceeds size limit')
+            return data,res.headers.get('ETag',''),res.headers.get('Last-Modified','')
+    except urllib.error.HTTPError as e:
+        if e.code==304: return None,etag,modified
+        raise
+
+def parsed_date(raw):
+    if not raw: return None
+    try: d=dt.datetime.fromisoformat(raw.replace('Z','+00:00'))
+    except ValueError:
+        try: d=parsedate_to_datetime(raw)
+        except (ValueError,TypeError,OverflowError): return None
+    if d is None: return None
+    return d.replace(tzinfo=d.tzinfo or UTC).astimezone(UTC).isoformat(timespec='seconds')
+
+def parse_feed(data,base):
+    result=[]
+    if data.lstrip().startswith(b'{'):
+        for x in json.loads(data).get('items',[])[:500]:
+            result.append((x.get('title',''),x.get('url') or x.get('external_url') or '',x.get('content_text') or x.get('content_html') or x.get('summary') or '',x.get('date_published') or x.get('date_modified'),str(x.get('id',''))))
+    else:
+        if re.search(br'<!\s*(DOCTYPE|ENTITY)',data,re.I): raise ValueError('DTD/entity declarations are not accepted')
+        root=ET.fromstring(data)
+        def tag(e): return e.tag.split('}')[-1]
+        def value(e,*keys):
+            for key in keys:
+                for child in e:
+                    if tag(child)==key: return ''.join(child.itertext())
+            return ''
+        for e in [e for e in root.iter() if tag(e) in ('item','entry')][:500]:
+            link=''
+            for child in e:
+                if tag(child)=='link' and child.attrib.get('rel','alternate')=='alternate': link=child.attrib.get('href') or child.text or ''; break
+            result.append((value(e,'title'),link,value(e,'encoded','content','description','summary'),value(e,'pubDate','published','updated','date'),value(e,'guid','id')))
+    for title,url,body,date,guid in result:
+        title=clean(title)[:500]; body=clean(body)[:30000]
+        if not title or not url: continue
+        try: url=canonical_url(urllib.parse.urljoin(base,url))
+        except ValueError: continue
+        yield {'title':title,'url':url,'text':body,'published':parsed_date(date),'guid':guid}
+
+def tokens(text): return set(re.findall(r'[a-z0-9][a-z0-9_.-]{2,}',text.lower()))-STOP
+def extract(text):
+    return sorted(set(x.upper() for x in re.findall(r'\b(?:CVE-\d{4}-\d{4,}|(?:T\d{4}(?:\.\d{3})?|G\d{4}|S\d{4}|TA\d{4}))\b',text,re.I)))
+def categories(text):
+    t=text.lower(); return [name for name,words in CATEGORIES.items() if any(w in t for w in words)] or ['General']
+def fingerprint(title,text): return hashlib.sha256((re.sub(r'\W+',' ',title.lower()).strip()+'\n'+re.sub(r'\W+',' ',text.lower())[:10000]).encode()).hexdigest()
+def similarity(a,b):
+    x,y=tokens(a),tokens(b); shared=x&y
+    return len(shared)/max(1,len(x|y)), sorted(shared)
+
+SCHEMA='''
+CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, reliability TEXT NOT NULL DEFAULT 'F', notes TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, last_attempt TEXT, last_success TEXT, error TEXT, etag TEXT DEFAULT '', modified TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS stories(id INTEGER PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', notes TEXT DEFAULT '', pinned INTEGER DEFAULT 0, demo INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS articles(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id), story_id INTEGER NOT NULL REFERENCES stories(id), title TEXT NOT NULL, url TEXT NOT NULL, body TEXT NOT NULL, published TEXT, collected TEXT NOT NULL, hash TEXT NOT NULL, entities TEXT NOT NULL, categories TEXT NOT NULL, reason TEXT NOT NULL, demo INTEGER DEFAULT 0, UNIQUE(source_id,url));
+CREATE INDEX IF NOT EXISTS articles_story ON articles(story_id);
+CREATE INDEX IF NOT EXISTS stories_updated ON stories(updated DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(title,body,entities,categories,content='articles',content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS article_insert AFTER INSERT ON articles BEGIN INSERT INTO articles_fts(rowid,title,body,entities,categories) VALUES(new.id,new.title,new.body,new.entities,new.categories); END;
+CREATE TRIGGER IF NOT EXISTS article_delete AFTER DELETE ON articles BEGIN INSERT INTO articles_fts(articles_fts,rowid,title,body,entities,categories) VALUES('delete',old.id,old.title,old.body,old.entities,old.categories); END;
+CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'Medium', created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
+'''
+
+class Store:
+    def __init__(self,path):
+        self.path=str(path); self.refresh_lock=threading.Lock(); self.refresh_state={'running':False,'message':'Idle'}
+        with self.db() as c: c.executescript(SCHEMA)
+    @contextlib.contextmanager
+    def db(self):
+        c=sqlite3.connect(self.path,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA journal_mode=WAL')
+        try:
+            yield c; c.commit()
+        except Exception: c.rollback(); raise
+        finally: c.close()
+    def rows(self,sql,args=()):
+        with self.db() as c: return [dict(r) for r in c.execute(sql,args)]
+    def seed_sources(self):
+        with self.db() as c:
+            c.executemany('INSERT OR IGNORE INTO sources(name,url,kind) VALUES(?,?,?)',SOURCES)
+    def add_source(self,obj):
+        name=str(obj['name']).strip()[:160]; url=canonical_url(str(obj['url'])); kind=str(obj.get('kind','Other'))[:100]; rel=str(obj.get('reliability','F'))
+        if not name or rel not in 'ABCDEF' or len(rel)!=1: raise ValueError('Invalid source name or reliability')
+        with self.db() as c: return c.execute('INSERT INTO sources(name,url,kind,reliability,notes) VALUES(?,?,?,?,?)',(name,url,kind,rel,str(obj.get('notes',''))[:3000])).lastrowid
+    def ingest(self,source_id,items,demo=False):
+        added=0
+        with self.db() as c:
+            for a in items:
+                if c.execute('SELECT 1 FROM articles WHERE source_id=? AND url=?',(source_id,a['url'])).fetchone(): continue
+                ent=extract(a['title']+' '+a['text']); cat=categories(a['title']+' '+a['text']); h=fingerprint(a['title'],a['text'])
+                exact=c.execute('SELECT story_id FROM articles WHERE demo=? AND (url=? OR hash=?) LIMIT 1',(int(demo),a['url'],h)).fetchone()
+                reason='New candidate'; sid=None
+                if exact: sid=exact[0]; reason='Exact URL or content match'
+                else:
+                    date=parsed_date(a.get('published')) or now(); d=dt.datetime.fromisoformat(date)
+                    start=(d-dt.timedelta(days=10)).isoformat(); end=(d+dt.timedelta(days=10)).isoformat()
+                    candidates=c.execute('SELECT a.story_id,a.title,a.body,a.entities FROM articles a WHERE a.demo=? AND coalesce(a.published,a.collected) BETWEEN ? AND ? ORDER BY a.collected DESC LIMIT 500',(int(demo),start,end)).fetchall()
+                    best=0
+                    for old in candidates:
+                        score,shared=similarity(a['title'],old['title']); common=set(ent)&set(json.loads(old['entities'])); cves=[x for x in common if x.startswith('CVE-')]
+                        if cves and score>=.16: score+=.32
+                        if score>=.48 and len(shared)>=2 and score>best:
+                            best=score; sid=old['story_id']; reason=f'Candidate title match {min(score,1):.2f}; shared: '+', '.join(shared[:8])
+                stamp=now()
+                if not sid: sid=c.execute('INSERT INTO stories(title,created,updated,demo) VALUES(?,?,?,?)',(a['title'],stamp,stamp,int(demo))).lastrowid
+                c.execute('INSERT INTO articles(source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(source_id,sid,a['title'],a['url'],a['text'],a.get('published'),stamp,h,json.dumps(ent),json.dumps(cat),reason,int(demo)))
+                c.execute('UPDATE stories SET updated=? WHERE id=?',(stamp,sid)); added+=1
+        return added
+    def refresh(self):
+        if not self.refresh_lock.acquire(False): return False
+        self.refresh_state={'running':True,'message':'Starting collection'}
+        threading.Thread(target=self._refresh,daemon=True).start(); return True
+    def _refresh(self):
+        total=0; failed=0
+        try:
+            for s in self.rows('SELECT * FROM sources WHERE enabled=1 ORDER BY id'):
+                self.refresh_state={'running':True,'message':'Collecting '+s['name']}
+                try:
+                    data,etag,modified=fetch(s['url'],s['etag'],s['modified'])
+                    if data is not None: total+=self.ingest(s['id'],parse_feed(data,s['url']))
+                    with self.db() as c: c.execute('UPDATE sources SET last_attempt=?,last_success=?,error=NULL,etag=?,modified=? WHERE id=?',(now(),now(),etag,modified,s['id']))
+                except Exception as e:
+                    failed+=1
+                    with self.db() as c: c.execute('UPDATE sources SET last_attempt=?,error=? WHERE id=?',(now(),str(e)[:350],s['id']))
+        finally:
+            self.refresh_state={'running':False,'message':f'Collection complete: {total} new publications, {failed} failed feeds'}; self.refresh_lock.release()
+    def stories(self,q='',category='',status='',pinned=False):
+        args=[]; clauses=[]
+        if q.strip():
+            terms=re.findall(r'[\w-]+',q)[:20]
+            if terms:
+                query=' AND '.join('"'+t.replace('"','')+'"' for t in terms)
+                clauses.append('s.id IN (SELECT a.story_id FROM articles a JOIN articles_fts f ON a.id=f.rowid WHERE articles_fts MATCH ?)');args.append(query)
+        if category: clauses.append('s.id IN (SELECT story_id FROM articles WHERE categories LIKE ?)');args.append('%"'+category+'"%')
+        if status: clauses.append('s.status=?');args.append(status)
+        if pinned: clauses.append('s.pinned=1')
+        where=' WHERE '+' AND '.join(clauses) if clauses else ''
+        results=self.rows('SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id ORDER BY s.pinned DESC,coalesce(max(a.published),s.updated) DESC LIMIT 250',args)
+        for r in results:
+            r['tags']=sorted(set(re.findall(r'"([^"]+)"',r['tags'] or '')));r['indicators']=sorted(set(re.findall(r'"([^"]+)"',r['indicators'] or '')))
+        return results
+    def detail(self,sid):
+        story=self.rows('SELECT * FROM stories WHERE id=?',(sid,))
+        if not story: raise ValueError('Story not found')
+        r=story[0]; r['articles']=self.rows('SELECT a.*,s.name AS publisher,s.kind,s.reliability FROM articles a JOIN sources s ON s.id=a.source_id WHERE story_id=? ORDER BY coalesce(a.published,a.collected),a.id',(sid,));r['evidence']=self.rows('SELECT * FROM evidence WHERE story_id=? ORDER BY id',(sid,))
+        for a in r['articles']: a['entities']=json.loads(a['entities']);a['categories']=json.loads(a['categories'])
+        return r
+    def update_story(self,sid,obj):
+        status=obj.get('status','new')
+        if status not in ('new','reading','reviewed','archived'): raise ValueError('Invalid status')
+        with self.db() as c: c.execute('UPDATE stories SET status=?,notes=?,pinned=? WHERE id=?',(status,str(obj.get('notes',''))[:30000],int(bool(obj.get('pinned',False))),sid))
+    def add_evidence(self,sid,obj):
+        claim=str(obj['claim']).strip()[:5000]; assessment=obj.get('assessment','Unverified'); aid=obj.get('article_id') or None
+        if not claim or assessment not in ('Unverified','Corroborated','Contradicted','Inconclusive'): raise ValueError('Invalid claim or assessment')
+        with self.db() as c:
+            if aid and not c.execute('SELECT 1 FROM articles WHERE id=? AND story_id=?',(aid,sid)).fetchone(): raise ValueError('Article not in event')
+            c.execute('INSERT INTO evidence(story_id,article_id,claim,assessment,notes,created) VALUES(?,?,?,?,?,?)',(sid,aid,claim,assessment,str(obj.get('notes',''))[:5000],now()))
+    def split(self,sid,aid):
+        with self.db() as c:
+            a=c.execute('SELECT * FROM articles WHERE id=? AND story_id=?',(aid,sid)).fetchone()
+            if not a: raise ValueError('Article not found')
+            if c.execute('SELECT count(*) FROM articles WHERE story_id=?',(sid,)).fetchone()[0]<2: raise ValueError('Cannot split a single publication')
+            if c.execute('SELECT 1 FROM evidence WHERE article_id=?',(aid,)).fetchone(): raise ValueError('Article has evidence references; resolve these before splitting')
+            new=c.execute('INSERT INTO stories(title,created,updated,demo) VALUES(?,?,?,?)',(a['title'],now(),now(),a['demo'])).lastrowid
+            c.execute('UPDATE articles SET story_id=?,reason=? WHERE id=?',(new,'Manually separated by analyst',aid)); return new
+    def demo(self):
+        demo_sources=[('Demo Advisory','https://example.invalid/demo-advisory'),('Demo Research','https://example.invalid/demo-research'),('Demo Press','https://example.invalid/demo-press')]
+        with self.db() as c:
+            for name,url in demo_sources:c.execute('INSERT OR IGNORE INTO sources(name,url,kind,enabled) VALUES(?,?,?,0)',(name,url,'Illustrative demo'))
+        scenarios=[(0,'Demo: fictional CVE-2099-1234 affects test gateway','Fictional demonstration of source comparison. Advisory notes patch available.','gateway'),(1,'Demo: fictional CVE-2099-1234 affects test gateway','Fictional research adds a distinct observation. No real vulnerability is asserted.','gateway-research'),(2,'Demo: phishing fraud targets fictional payment team','Fictional example of payment fraud and credential theft.','phishing'),(0,'Demo: energy sector ransomware tabletop exercise','Fictional training scenario for energy sector continuity risk.','energy')]
+        for n,title,body,slug in scenarios:
+            sid=self.rows('SELECT id FROM sources WHERE url=?',(demo_sources[n][1],))[0]['id'];self.ingest(sid,[{'title':title,'url':'https://example.invalid/'+slug,'text':body,'published':now()}],True)
+
+def export_story(story):
+    out=[f'# {story["title"]}',f'Event ID: EVT-{story["id"]:06d}',f'Status: {story["status"]}',f'Demo: {bool(story["demo"])}','', '## Analyst notes',story['notes'] or '(None)','', '## Publications', 'Publication counts do not establish independent corroboration.']
+    for a in story['articles']: out += ['',f'- SRC-{a["source_id"]:06d} / PUB-{a["id"]:06d}: {a["publisher"]} — {a["title"]}',f'  URL: {a["url"]}',f'  Published: {a["published"] or "Unknown"}; collected: {a["collected"]}; reliability: {a["reliability"]}',f'  Candidate relationship: {a["reason"]}']
+    out += ['', '## Evidence register']
+    for e in story['evidence']: out += ['',f'- EVD-{e["id"]:06d}: {e["claim"]} ({e["assessment"]})',f'  Publication ID: {e["article_id"] or "Not specified"}',f'  Notes: {e["notes"]}']
+    return '\n'.join(out)+'\n'
