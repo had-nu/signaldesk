@@ -1,12 +1,21 @@
-"""Extraction job execution and the foundation content-preservation step."""
+"""Extraction job execution and the progressive extraction entry point."""
 from __future__ import annotations
 
 import re
 import threading
+from dataclasses import dataclass
 
 from .models import ContentRecord, ExtractionOutcome, now
 
 _JOB_ID = re.compile(r'^(?:JOB-)?(\d+)$', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ExtractionOptions:
+    """Per-job options passed to an extractor."""
+
+    force_refresh: bool = False
+    include_pdf: bool = True
 
 
 def parse_job_id(value):
@@ -16,12 +25,11 @@ def parse_job_id(value):
     return int(match.group(1))
 
 
-def preserve_feed_content(store, article_id):
-    """Foundation extractor: retain the feed-provided snippet without network access.
+def preserve_feed_content(store, article_id, options=None):
+    """Retain the feed-provided content without network access.
 
-    Public HTML and PDF retrieval are introduced in the next specification
-    phases.  This step makes the job pipeline usable and keeps L0/L1 evidence
-    available for the search and export phases.
+    This step always runs before public retrieval.  It keeps the L0/L1 evidence
+    available when a later extraction is restricted or fails.
     """
     rows = store.rows('SELECT id,url,body,collected FROM articles WHERE id=?', (article_id,))
     if not rows:
@@ -37,17 +45,24 @@ def preserve_feed_content(store, article_id):
     return ExtractionOutcome('completed', 'metadata_only')
 
 
+def default_extractor(store, article_id, options=None):
+    """Load the progressive extractor lazily to avoid an import cycle."""
+    from .html_extractor import enrich_publication
+
+    return enrich_publication(store, article_id, options)
+
+
 class ExtractionRunner:
     """Runs extraction jobs in a daemon thread, one publication at a time.
 
-    Sequential execution keeps SQLite writes predictable in the foundation
-    phase.  The access-policy and fetcher modules already expose the bounded
-    domain limiter needed by the later HTML/PDF workers.
+    Sequential execution keeps SQLite writes predictable and guarantees a
+    single request per domain.  The fetcher and domain limiter enforce the
+    public-access policy for every retrieved resource.
     """
 
     def __init__(self, store, extractor=None):
         self.store = store
-        self.extractor = extractor or preserve_feed_content
+        self.extractor = extractor or default_extractor
         self._active = set()
         self._lock = threading.Lock()
 
@@ -67,6 +82,8 @@ class ExtractionRunner:
         try:
             if not self.store.start_job(job_id):
                 return
+            settings = self.store.job_options(job_id)
+            options = ExtractionOptions(force_refresh=settings['force_refresh'], include_pdf=settings['include_pdf'])
             for item in self.store.pending_items(job_id):
                 if self.store.job_state(job_id) == 'cancelled':
                     break
@@ -74,7 +91,7 @@ class ExtractionRunner:
                 if not self.store.job_item_started(job_id, article_id):
                     continue
                 try:
-                    outcome = self.extractor(self.store, article_id)
+                    outcome = self.extractor(self.store, article_id, options)
                     if not isinstance(outcome, ExtractionOutcome):
                         raise TypeError('Extractor returned an invalid outcome')
                 except Exception as exc:

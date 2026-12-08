@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, q
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
 '''
 
-SCHEMA_VERSION=1
+SCHEMA_VERSION=2
 EXTRACTION_SCHEMA=[
 '''CREATE TABLE IF NOT EXISTS publication_content(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, content_type TEXT NOT NULL CHECK(content_type IN ('snippet','summary','full_text','pdf')), content_format TEXT NOT NULL CHECK(content_format IN ('feed','html','pdf','text')), content_level TEXT NOT NULL CHECK(content_level IN ('L0','L1','L2','L3')), text_content TEXT NOT NULL DEFAULT '', origin_url TEXT NOT NULL, retrieved_at TEXT NOT NULL, content_hash TEXT, word_count INTEGER NOT NULL DEFAULT 0, extractor_version TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), error_reason TEXT NOT NULL DEFAULT '', is_truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)''',
 '''CREATE INDEX IF NOT EXISTS publication_content_article ON publication_content(article_id)''',
@@ -168,6 +168,9 @@ EXTRACTION_SCHEMA=[
 '''CREATE TABLE IF NOT EXISTS extraction_job_items(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES extraction_jobs(id) ON DELETE CASCADE, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), reason TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL, UNIQUE(job_id,article_id))''',
 '''CREATE INDEX IF NOT EXISTS extraction_job_items_job ON extraction_job_items(job_id,status)''',
 ]
+CACHE_SCHEMA=[
+'''CREATE TABLE IF NOT EXISTS publication_fetch_cache(article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, url TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', last_modified TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('completed','restricted','failed','unsupported')), reason TEXT NOT NULL DEFAULT '', retry_after REAL NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '')''',
+]
 
 class Store:
     def __init__(self,path):
@@ -178,15 +181,17 @@ class Store:
     def migrate(self):
         with self.db() as c:
             version=c.execute('PRAGMA user_version').fetchone()[0]
-            if version>=SCHEMA_VERSION: return
-            if version!=0: raise ValueError(f'Unsupported database schema version {version}')
-            for statement in EXTRACTION_SCHEMA: c.execute(statement)
-            stamp=now()
-            legacy=c.execute('SELECT a.id,a.url,a.body,a.collected FROM articles a WHERE NOT EXISTS (SELECT 1 FROM publication_content pc WHERE pc.article_id=a.id)').fetchall()
-            for row in legacy:
-                text=(row['body'] or '').strip()
-                self._insert_content(c,row['id'],ContentRecord('snippet','feed','L1' if text else 'L0',text,row['url'],extractor_version='legacy-feed-v0',retrieved_at=row['collected'] or stamp))
-            c.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+            if version>SCHEMA_VERSION: raise ValueError(f'Unsupported database schema version {version}')
+            if version<1:
+                for statement in EXTRACTION_SCHEMA: c.execute(statement)
+                stamp=now()
+                legacy=c.execute('SELECT a.id,a.url,a.body,a.collected FROM articles a WHERE NOT EXISTS (SELECT 1 FROM publication_content pc WHERE pc.article_id=a.id)').fetchall()
+                for row in legacy:
+                    text=(row['body'] or '').strip()
+                    self._insert_content(c,row['id'],ContentRecord('snippet','feed','L1' if text else 'L0',text,row['url'],extractor_version='legacy-feed-v0',retrieved_at=row['collected'] or stamp))
+            if version<2:
+                for statement in CACHE_SCHEMA: c.execute(statement)
+            if version<SCHEMA_VERSION: c.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
     def recover_jobs(self):
         with self.db() as c:
             stamp=now()
@@ -305,6 +310,9 @@ class Store:
             a['content_level']=best_level([c['content_level'] for c in a['contents']])
         return r
     def _insert_content(self,c,article_id,record):
+        if record.content_hash is None:
+            row=c.execute('SELECT id FROM publication_content WHERE article_id=? AND content_type=? AND origin_url=? AND content_hash IS NULL',(article_id,record.content_type,record.origin_url)).fetchone()
+            if row: return row[0]
         cur=c.execute('INSERT OR IGNORE INTO publication_content(article_id,content_type,content_format,content_level,text_content,origin_url,retrieved_at,content_hash,word_count,extractor_version,status,error_reason,is_truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(article_id,record.content_type,record.content_format,record.content_level,record.text_content,record.origin_url,record.retrieved_at,record.content_hash,record.word_count,record.extractor_version,record.status,record.error_reason,int(record.is_truncated),now()))
         if cur.rowcount: return cur.lastrowid
         row=c.execute('SELECT id FROM publication_content WHERE article_id=? AND content_type=? AND origin_url=? AND content_hash IS ?',(article_id,record.content_type,record.origin_url,record.content_hash)).fetchone()
@@ -334,6 +342,20 @@ class Store:
         article=rows[0];article['entities']=json.loads(article['entities']);article['categories']=json.loads(article['categories'])
         contents=self.contents(article_id);documents=self.documents(article_id)
         return {'article':article,'content_level':best_level([x['content_level'] for x in contents]),'contents':contents,'documents':documents}
+    def fetch_cache(self,article_id,url):
+        try: url=canonical_url(url)
+        except ValueError: return None
+        rows=self.rows('SELECT * FROM publication_fetch_cache WHERE article_id=? AND url=?',(int(article_id),url))
+        return rows[0] if rows else None
+    def record_fetch(self,article_id,url,status,reason='',etag='',last_modified='',retry_after=0,content_type=''):
+        if status not in ('completed','restricted','failed','unsupported'): raise ValueError('Invalid fetch cache status')
+        url=canonical_url(url)
+        with self.db() as c:
+            c.execute('INSERT INTO publication_fetch_cache(article_id,url,etag,last_modified,fetched_at,status,reason,retry_after,content_type) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET url=excluded.url,etag=excluded.etag,last_modified=excluded.last_modified,fetched_at=excluded.fetched_at,status=excluded.status,reason=excluded.reason,retry_after=excluded.retry_after,content_type=excluded.content_type',(int(article_id),url,str(etag or '')[:1000],str(last_modified or '')[:200],now(),status,str(reason or '')[:500],max(0.0,float(retry_after or 0)),str(content_type or '')[:200]))
+    def job_options(self,job_id):
+        rows=self.rows('SELECT force_refresh,include_pdf FROM extraction_jobs WHERE id=?',(int(job_id),))
+        if not rows: raise ValueError('Extraction job not found')
+        return {'force_refresh':bool(rows[0]['force_refresh']),'include_pdf':bool(rows[0]['include_pdf'])}
     def create_extraction_job(self,story_ids=None,article_ids=None,force_refresh=False,include_pdf=True):
         if (story_ids is None)==(article_ids is None): raise ValueError('Specify story_ids or article_ids')
         with self.db() as c:

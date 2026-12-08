@@ -4,7 +4,7 @@
   <img src="static/icon.png" alt="SignalDesk CTI radar icon" width="120" height="120">
 </p>
 
-Local-first research desk for personal cyber threat intelligence. Independent implementation — no Pharos code, assets, interface, or proprietary license reused.
+Local-first research desk for personal cyber threat intelligence. Independent implementation with no proprietary code, assets, interface, or license reused.
 
 ## Interface (v0.1.1)
 
@@ -55,18 +55,20 @@ A means completely reliable, B usually reliable and C fairly reliable. The appli
 
 ## Progressive content extraction (SPEC-01)
 
-The v0.2 development branch adds the foundation for progressive content extraction:
+The v0.2 development branch adds progressive content extraction:
 
-- A transactional schema migration (`PRAGMA user_version = 1`) introduces `publication_content`, `publication_documents` and extraction jobs. Existing databases migrate in place; feed content is retained as an L1 snippet and is never reclassified as full text.
+- A transactional schema migration (`PRAGMA user_version = 2`) introduces `publication_content`, `publication_documents`, extraction jobs and a retrieval cache. Existing databases migrate in place; legacy feed content is retained as an L1 snippet and is never reclassified as full text.
 - Content levels L0–L3 are stored per publication. The overview and event dialog show the best available level for each event and publication.
-- Individual publications can be enriched from the event dialog. This foundation job preserves the feed snippet; public HTML and PDF retrieval, enriched indexing and consolidated export follow in the next phases of SPEC-01.
+- Individual publications can be enriched from the event dialog. The job preserves the feed snippet, retrieves the selected public HTML page, extracts the main article text and preserves headings and lists. Explicitly labelled summaries are stored as L2; ambiguous or paywalled extraction is partial. L3 is assigned only when the available evidence indicates a complete article.
 - A publisher access policy rejects non-public destinations, revalidates redirects, honours `robots.txt`, applies size, time and redirect limits, and pins validated DNS answers for the HTTP client. Retrieval never bypasses authentication, paywalls or CAPTCHAs.
+- Successful responses are cached for seven days and revalidated with `ETag` and `Last-Modified`. A failed refresh leaves previously stored content available.
+- PDF retrieval, enriched search indexing and consolidated export follow in later phases of SPEC-01.
 
-`SPEC-01.md` contains the full specification, roadmap and acceptance criteria. The foundation phase does not yet crawl linked articles: the network fetcher and access policy are implemented and covered by tests, but the job preserves the feed snippet only.
+`SPEC-01.md` contains the full specification, roadmap and acceptance criteria. The current phase extracts public HTML only; direct PDF links are reported as unsupported until the PDF phase is implemented.
 
 ## Design
 
-Python standard-library HTTP server (loopback only), SQLite with full-text search, responsive HTML/CSS/JavaScript UI. A single process owns ingestion, storage and the dashboard. No cloud service is required; feed requests and links to original articles use the public Internet. Articles store the text supplied by the feed, not all paywalled or full-text content. No automatic crawling of linked articles.
+Python standard-library HTTP server (loopback only), SQLite with full-text search, responsive HTML/CSS/JavaScript UI. A single process owns ingestion, storage and the dashboard. No cloud service is required; feed requests, selected publication pages and links to original articles use the public Internet. Enrichment retrieves only the publication selected by the analyst, not linked articles or the publisher's wider site.
 
 ### Correlation rules
 
@@ -79,7 +81,7 @@ Python standard-library HTTP server (loopback only), SQLite with full-text searc
 
 ### Implementation limits
 
-The source list is a small starting set, not a comprehensive CTI catalogue. Actual feed accessibility depends on the publisher and your network; collection failures are visible. RSS updates to previously imported URLs are not version-tracked in this release. Article text is limited to 30,000 characters per item, feed responses to 4 MiB and 500 entries; stored text is not a forensic image. Search is keyword-based and ranks matches by relevance (SQLite bm25); results are paginated 50 at a time. Clustering uses a bounded heuristic and can produce false merges or missed matches. The app is single-user and intended only for trusted local operation. It checks local Host/Origin, rejects non-public feed destinations and rechecks redirects, sanitises displayed content, and does not execute feed HTML. These safeguards are not a substitute for a security audit; do not expose the server to other networks, and only add sources you trust. DNS checks are not a guarantee against DNS rebinding. No LLM is connected in v0.1.
+The source list is a small starting set, not a comprehensive CTI catalogue. Actual feed accessibility depends on the publisher and your network; collection failures are visible. RSS updates to previously imported URLs are not version-tracked in this release. Article text is limited to 30,000 characters per item, feed responses to 4 MiB and 500 entries; stored text is not a forensic image. Enrichment fetches only the selected publication page, with a 5 MiB response limit, a 15-second timeout, at most five redirects and two retries. Extracted text is capped at 250,000 characters. HTML extraction is a heuristic: navigation removal, main-content selection and completeness scoring can miss text or retain unrelated material, and L3 is an evidence label rather than a guarantee that the publisher made the whole article public. Search is keyword-based and ranks matches by relevance (SQLite bm25); results are paginated 50 at a time. Clustering uses a bounded heuristic and can produce false merges or missed matches. The app is single-user and intended only for trusted local operation. It checks local Host/Origin, rejects non-public feed and enrichment destinations, validates every redirect, pins the validated DNS addresses for each enrichment request, sanitises displayed content, and does not execute feed or publication HTML. These safeguards are not a substitute for a security audit; do not expose the server to other networks, and only add sources you trust. No LLM is connected in v0.2.
 
 ## Next iterations
 

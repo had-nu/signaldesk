@@ -3,8 +3,10 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 from core import Store
-from extraction.jobs import ExtractionRunner, parse_job_id, preserve_feed_content
+from extraction.jobs import ExtractionRunner, default_extractor, parse_job_id, preserve_feed_content
 from extraction.models import ExtractionOutcome
 
 
@@ -25,7 +27,7 @@ class TestExtractionJobs(unittest.TestCase):
         self.assertEqual(job['state'], 'pending')
         self.assertEqual(job['progress']['total'], 4)
         self.assertEqual(job['job_id'], f'JOB-{job["id"]:06d}')
-        ExtractionRunner(self.store).run(job['id'])
+        ExtractionRunner(self.store, extractor=preserve_feed_content).run(job['id'])
         finished = self.store.extraction_job(job['id'])
         self.assertEqual(finished['state'], 'completed')
         self.assertEqual(finished['progress']['completed'], 4)
@@ -36,13 +38,13 @@ class TestExtractionJobs(unittest.TestCase):
             self.assertTrue(content['contents'][0]['text_content'])
 
         second = self.store.create_extraction_job(article_ids=self.article_ids)
-        ExtractionRunner(self.store).run(second['id'])
+        ExtractionRunner(self.store, extractor=preserve_feed_content).run(second['id'])
         with self.store.db() as connection:
             self.assertEqual(connection.execute('SELECT count(*) FROM publication_content').fetchone()[0], 4)
         self.assertEqual(self.store.extraction_job(second['id'])['state'], 'completed')
 
     def test_partial_failure_retains_successful_items(self):
-        def extractor(store, article_id):
+        def extractor(store, article_id, options=None):
             if article_id % 2:
                 raise RuntimeError('fixture failure')
             return ExtractionOutcome('completed', 'fixture success')
@@ -55,11 +57,30 @@ class TestExtractionJobs(unittest.TestCase):
         self.assertGreaterEqual(finished['progress']['failed'], 1)
         self.assertTrue(any(item['reason'] == 'fixture failure' for item in finished['items']))
 
+    def test_default_extractor_uses_the_progressive_pipeline(self):
+        with patch('extraction.html_extractor.enrich_publication', return_value=ExtractionOutcome('completed', 'stub')) as mocked:
+            outcome = default_extractor(self.store, self.article_ids[0], None)
+        self.assertEqual(outcome.reason, 'stub')
+        mocked.assert_called_once()
+
+    def test_runner_passes_job_options_to_the_extractor(self):
+        seen = []
+
+        def extractor(store, article_id, options=None):
+            seen.append(options)
+            return ExtractionOutcome('completed', 'fixture')
+
+        job = self.store.create_extraction_job(article_ids=self.article_ids[:1], force_refresh=True, include_pdf=False)
+        ExtractionRunner(self.store, extractor=extractor).run(job['id'])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].force_refresh)
+        self.assertFalse(seen[0].include_pdf)
+
     def test_cancellation_marks_pending_items(self):
         started = threading.Event()
         release = threading.Event()
 
-        def extractor(store, article_id):
+        def extractor(store, article_id, options=None):
             started.set()
             release.wait(2)
             return ExtractionOutcome('completed', 'fixture')
