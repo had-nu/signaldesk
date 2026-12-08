@@ -19,7 +19,7 @@ cd signaldesk
 python3 -m signaldesk
 ```
 
-Open **http://127.0.0.1:8765** and select **Collect feeds**. The initial four feed URLs are starter candidates; disable any that are not useful and add alternatives in Source register. Individual collection failures are displayed in Source register. Scheduled refresh repeats every 60 minutes while the application runs. Ctrl+C stops it.
+Open **http://127.0.0.1:8765** and select **Collect feeds**. The initial four feed URLs are starter candidates; see [Default feed sources](#default-feed-sources). Disable any that are not useful and add alternatives in Source register. Individual collection failures are displayed in Source register. Scheduled refresh repeats every 60 minutes while the application runs. Ctrl+C stops it.
 
 Windows: use `py -3 -m signaldesk` instead of `python3 -m signaldesk`.
 
@@ -30,6 +30,19 @@ python3 -m signaldesk --demo --no-default-sources --interval 0 --data ./demo.db
 ```
 
 The demo consists exclusively of clearly marked fictional records (including fictional CVEs); never treat them as intelligence. Use a separate database for production research. The normal database defaults to `~/.signaldesk/signaldesk.db`; back up that database with the application stopped. To change the port, use `--port 8766`. To choose a different data file, use `--data PATH`. For manual-only collection, use `--interval 0`. 
+
+## Default feed sources
+
+The starter set has four public feeds. This table orders them by general editorial authority and gives a suggested starting reliability rating.
+
+| Source | Type | Feed URL | Suggested rating |
+| --- | --- | --- | --- |
+| CISA Advisories | Government / CERT | <https://www.cisa.gov/cybersecurity-advisories/all.xml> | A |
+| Microsoft MSRC | Vendor | <https://api.msrc.microsoft.com/update-guide/rss> | A |
+| KrebsOnSecurity | Independent research | <https://krebsonsecurity.com/feed/> | B |
+| BleepingComputer | Media | <https://www.bleepingcomputer.com/feed/> | C |
+
+A means completely reliable, B usually reliable and C fairly reliable. The application does not apply these ratings automatically: every new source starts at F (cannot yet be assessed). Confirm or change the rating in Source register. A rating describes the publisher, not one article; a vendor is authoritative mainly for its own products, and early media reporting needs corroboration.
 
 ## Workflow
 
