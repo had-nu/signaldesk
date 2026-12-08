@@ -9,11 +9,12 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 from core import Store
 from signaldesk import handler
+from extraction.jobs import ExtractionRunner, preserve_feed_content
 
 class TestAPI(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'db.sqlite');self.store.demo()
-        self.server=ThreadingHTTPServer(('127.0.0.1',0),None);self.port=self.server.server_address[1];self.server.RequestHandlerClass=handler(self.store,self.port);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.base=f'http://127.0.0.1:{self.port}'
+        self.server=ThreadingHTTPServer(('127.0.0.1',0),None);self.port=self.server.server_address[1];self.server.RequestHandlerClass=handler(self.store,self.port,ExtractionRunner(self.store,extractor=preserve_feed_content));self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.base=f'http://127.0.0.1:{self.port}'
     def tearDown(self):self.server.shutdown();self.server.server_close();self.thread.join();self.tmp.cleanup()
     def request(self,path,data=None,headers=None):
         req=urllib.request.Request(self.base+path,data=json.dumps(data).encode() if data is not None else None,headers=({'Content-Type':'application/json'} if data is not None else {}) | (headers or {}))

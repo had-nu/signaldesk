@@ -3,7 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from core import SCHEMA, Store
+from core import EXTRACTION_SCHEMA, SCHEMA, Store
 
 
 class TestMigration(unittest.TestCase):
@@ -19,7 +19,7 @@ class TestMigration(unittest.TestCase):
 
             store = Store(path)
             with store.db() as connection:
-                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 1)
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
                 self.assertEqual(connection.execute('SELECT count(*) FROM articles').fetchone()[0], 1)
                 row = connection.execute('SELECT * FROM publication_content WHERE article_id=9').fetchone()
                 self.assertEqual(row['content_type'], 'snippet')
@@ -34,8 +34,36 @@ class TestMigration(unittest.TestCase):
             # The migration must be safe to execute repeatedly.
             second = Store(path)
             with second.db() as connection:
-                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 1)
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
                 self.assertEqual(connection.execute('SELECT count(*) FROM publication_content').fetchone()[0], 1)
+
+    def test_version_one_database_gains_the_fetch_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'v1.db'
+            with sqlite3.connect(path) as connection:
+                connection.executescript(SCHEMA)
+                for statement in EXTRACTION_SCHEMA:
+                    connection.execute(statement)
+                connection.execute('PRAGMA user_version=1')
+                connection.execute("INSERT INTO sources(id,name,url,kind) VALUES(1,'Legacy','https://example.com/feed','Media')")
+                connection.execute("INSERT INTO stories(id,title,created,updated) VALUES(1,'Legacy event','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+                connection.execute("INSERT INTO articles(id,source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason) VALUES(1,1,1,'Legacy article','https://example.com/a','Body',NULL,'2026-01-01T00:00:00+00:00','h','[]','[\"General\"]','r')")
+                connection.execute("INSERT INTO publication_content(article_id,content_type,content_format,content_level,text_content,origin_url,retrieved_at,content_hash,word_count,extractor_version,status,error_reason,is_truncated,created_at) VALUES(1,'snippet','feed','L1','Body','https://example.com/a','2026-01-01T00:00:00+00:00','hash',1,'legacy-feed-v0','completed','',0,'2026-01-01T00:00:00+00:00')")
+
+            store = Store(path)
+            with store.db() as connection:
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(connection.execute('SELECT count(*) FROM publication_content').fetchone()[0], 1)
+                self.assertEqual(connection.execute('SELECT count(*) FROM publication_fetch_cache').fetchone()[0], 0)
+            self.assertIsNone(store.fetch_cache(1, 'https://example.com/a'))
+            store.record_fetch(1, 'https://example.com/a', 'completed', 'ok', etag='"v1"', content_type='text/html')
+            cache = store.fetch_cache(1, 'https://example.com/a')
+            self.assertEqual(cache['status'], 'completed')
+            self.assertEqual(cache['etag'], '"v1"')
+            store.record_fetch(1, 'https://example.com/a', 'restricted', 'subscription_paywall')
+            self.assertEqual(store.fetch_cache(1, 'https://example.com/a')['reason'], 'subscription_paywall')
+            with self.assertRaises(ValueError):
+                store.record_fetch(1, 'https://example.com/a', 'bogus')
 
     def test_new_ingestion_creates_feed_snippet_content(self):
         with tempfile.TemporaryDirectory() as tmp:
