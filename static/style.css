@@ -122,6 +122,9 @@ dialog::backdrop { background: #202a2455; }
 .publication p { white-space: pre-wrap; margin: 6px 0; }
 .publication details { margin: 7px 0; }
 .publication summary { cursor: pointer; color: var(--accent); }
+.content-record { padding: 9px 0; border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.content-record:first-of-type { border-top: 0; }
+.content-record p { margin: 5px 0; }
 .evidence { padding: 9px 0; border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
 .watch { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
 .watch .actions { display: flex; gap: 6px; flex-wrap: wrap; }
