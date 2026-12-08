@@ -53,6 +53,17 @@ A means completely reliable, B usually reliable and C fairly reliable. The appli
 5. **Watchlists & PIRs:** persist a keyword query and priority. Open matching events on demand. Search uses the same rules as Overview, including AND matching of terms within the same publication; there are no background notifications.
 6. **Evidence register:** associate a claim with a publication and manually evaluate its credibility, recording corroboration, contradictions or uncertainty. This is not an automated assessment. Export an event's notes, sources, timestamps and evidence as Markdown.
 
+## Progressive content extraction (SPEC-01)
+
+The v0.2 development branch adds the foundation for progressive content extraction:
+
+- A transactional schema migration (`PRAGMA user_version = 1`) introduces `publication_content`, `publication_documents` and extraction jobs. Existing databases migrate in place; feed content is retained as an L1 snippet and is never reclassified as full text.
+- Content levels L0–L3 are stored per publication. The overview and event dialog show the best available level for each event and publication.
+- Individual publications can be enriched from the event dialog. This foundation job preserves the feed snippet; public HTML and PDF retrieval, enriched indexing and consolidated export follow in the next phases of SPEC-01.
+- A publisher access policy rejects non-public destinations, revalidates redirects, honours `robots.txt`, applies size, time and redirect limits, and pins validated DNS answers for the HTTP client. Retrieval never bypasses authentication, paywalls or CAPTCHAs.
+
+`SPEC-01.md` contains the full specification, roadmap and acceptance criteria. The foundation phase does not yet crawl linked articles: the network fetcher and access policy are implemented and covered by tests, but the job preserves the feed snippet only.
+
 ## Design
 
 Python standard-library HTTP server (loopback only), SQLite with full-text search, responsive HTML/CSS/JavaScript UI. A single process owns ingestion, storage and the dashboard. No cloud service is required; feed requests and links to original articles use the public Internet. Articles store the text supplied by the feed, not all paywalled or full-text content. No automatic crawling of linked articles.
