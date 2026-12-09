@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from core import Store, categories
+from extraction.models import ContentRecord
 
 class TestSearch(unittest.TestCase):
     def setUp(self):
@@ -96,5 +97,65 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(self.store.recategorize(),1)
         with self.store.db() as c:
             self.assertEqual(json.loads(c.execute("SELECT categories FROM articles WHERE url='https://x.example/j1'").fetchone()[0]),['General'])
+
+    def article_id(self):
+        return self.store.detail(self.store.stories()[0]['id'])['articles'][0]['id']
+
+    def add_content(self,ctype,fmt,level,text,status='completed',suffix='doc'):
+        return self.store.add_content(self.article_id(),ContentRecord(ctype,fmt,level,text,'https://x.example/'+suffix,status=status))
+
+    def test_pdf_text_is_searchable_with_page_and_publication(self):
+        self.add('Regional operations','A feed preview without the campaign name.','k1')
+        self.add_content('pdf','pdf','L3','[Page 1]\nScope and summary.\n[Page 4]\nThe cryptojack campaign disrupted billing systems.',suffix='report.pdf')
+        results=self.store.stories('cryptojack')
+        self.assertEqual(len(results),1)
+        self.assertEqual(self.store.story_total('cryptojack'),1)
+        match=results[0]['match']
+        self.assertEqual(match['content_type'],'pdf')
+        self.assertEqual(match['label'],'PDF document')
+        self.assertEqual(match['content_level'],'L3')
+        self.assertEqual(match['page'],4)
+        self.assertEqual(match['publication'],'A')
+        self.assertEqual(match['title'],'Regional operations')
+
+    def test_restricted_content_is_not_searchable(self):
+        self.add('Metered report','Public preview only.','l1')
+        self.add_content('full_text','html','L2','The hidden quokka passage must not surface.',status='restricted',suffix='metered')
+        self.assertEqual(self.titles('quokka'),[])
+        self.assertEqual(self.store.story_total('quokka'),0)
+
+    def test_content_search_index_tracks_updates(self):
+        self.add('Mutable extraction','Feed preview.','m1')
+        self.add_content('full_text','html','L2','The quokka paragraph is current.',suffix='live')
+        self.assertEqual(self.titles('quokka'),['Mutable extraction'])
+        with self.store.db() as c:
+            c.execute("UPDATE publication_content SET text_content='The wombat paragraph is current.' WHERE origin_url='https://x.example/live'")
+        self.assertEqual(self.titles('quokka'),[])
+        self.assertEqual(self.titles('wombat'),['Mutable extraction'])
+        self.assertEqual(self.store.stories('wombat')[0]['match']['label'],'Full text')
+
+    def test_feed_title_match_is_reported_as_feed_content(self):
+        self.add('Zebra intrusion affects logistics','Body without the animal name.','n1')
+        results=self.store.stories('zebra')
+        self.assertEqual(len(results),1)
+        self.assertEqual(results[0]['match']['content_type'],'feed')
+        self.assertEqual(results[0]['match']['label'],'Feed content')
+
+    def test_terms_can_span_content_documents_within_one_publication(self):
+        self.add('Energy operations','The energy supplier published a feed preview.','o1')
+        self.add_content('full_text','html','L3','The extracted page describes the ransomware encryption step.',suffix='energy-page')
+        self.assertEqual(self.titles('energy ransomware'),['Energy operations'])
+        self.assertEqual(self.store.stories('energy ransomware')[0]['match']['content_type'],'full_text')
+
+    def test_content_match_retains_publication_association(self):
+        self.store.ingest(self.a,[{'title':'Shared event','url':'https://x.example/shared','text':'First feed account.','published':None}])
+        self.store.ingest(self.b,[{'title':'Shared event','url':'https://x.example/shared','text':'Second feed account.','published':None}])
+        detail=self.store.detail(self.store.stories()[0]['id'])
+        target=next(article for article in detail['articles'] if article['source_id']==self.b)
+        self.store.add_content(target['id'],ContentRecord('pdf','pdf','L3','The narwhal indicator appears in the attached report.','https://x.example/shared.pdf'))
+        results=self.store.stories('narwhal')
+        self.assertEqual(len(results),1)
+        self.assertEqual(results[0]['match']['article_id'],target['id'])
+        self.assertEqual(results[0]['match']['publication'],'B')
 
 if __name__=='__main__':unittest.main()

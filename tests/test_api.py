@@ -74,4 +74,17 @@ class TestAPI(unittest.TestCase):
         cancelled=self.post(f'/api/extraction/jobs/{single["job_id"]}/cancel',{})
         self.assertIn(cancelled['state'],('cancelled','completed'))
 
+    def test_search_reports_enriched_content_match(self):
+        from extraction.models import ContentRecord
+        story_id=self.get('/api/stories')[0]['id']
+        detail=self.get(f'/api/story/{story_id}')
+        article_id=detail['articles'][0]['id']
+        self.store.add_content(article_id,ContentRecord('full_text','html','L2','The krakenmarker passage was extracted from the public page.','https://example.com/api-enriched'))
+        results=self.get('/api/stories?q=krakenmarker')
+        self.assertEqual(len(results),1)
+        self.assertEqual(results[0]['id'],story_id)
+        self.assertEqual(results[0]['match']['content_type'],'full_text')
+        self.assertEqual(results[0]['match']['label'],'Full text')
+        self.assertEqual(results[0]['match']['content_level'],'L2')
+
 if __name__=='__main__':unittest.main()

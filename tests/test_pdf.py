@@ -204,6 +204,23 @@ class PdfExtractionTests(unittest.TestCase):
         document = parse_html(markup, URL)
         self.assertEqual([link[0] for link in document.pdf_links], ['https://news.example/files/ok.pdf'])
 
+    def test_pdf_extraction_is_searchable_after_enrichment(self):
+        article_id = self.article('')
+        fake = FakeFetcher([
+            response(html_with_pdf_link()),
+            response(PDF_BODY, headers={'content-type': 'application/pdf'}, url=PDF_URL),
+        ])
+        outcome = enrich_publication(self.store, article_id, fetcher=fake, reader_factory=reader_factory(pages=('The zephyrquake marker exists only in the attached PDF report. ' * 5,)))
+        self.assertEqual(outcome.status, 'completed')
+        results = self.store.stories('zephyrquake')
+        self.assertEqual(len(results), 1)
+        self.assertEqual(self.store.story_total('zephyrquake'), 1)
+        match = results[0]['match']
+        self.assertEqual(match['content_type'], 'pdf')
+        self.assertEqual(match['label'], 'PDF document')
+        self.assertEqual(match['content_level'], 'L3')
+        self.assertEqual(match['article_id'], article_id)
+
     def test_enrichment_retrieves_linked_public_pdf(self):
         article_id = self.article('')
         fake = FakeFetcher([

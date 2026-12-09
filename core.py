@@ -120,15 +120,31 @@ def tokens(text): return set(re.findall(r'[a-z0-9][a-z0-9_.-]{2,}',text.lower())
 IDENT=re.compile(r'\b(?:CVE-\d{4}-\d{4,}|(?:T\d{4}(?:\.\d{3})?|G\d{4}|S\d{4}|TA\d{4}))\b',re.I)
 def extract(text): return sorted(set(x.upper() for x in IDENT.findall(text)))
 QUERY_STOP=set('a an and are as at be been but by for from has have if in into is it its not of on or that the their them then there these this to was were what when where which who will with'.split())
-def search_query(q):
+def search_terms(q):
     terms=[x.upper() for x in extract(q)]
     rest=IDENT.sub(' ',q)
     for t in re.findall(r'[\w-]+',rest):
         t=t.strip('-')
         if len(t)<2 or t.lower() in QUERY_STOP: continue
         terms.append(t)
-    parts=['"'+t+'"*' if re.fullmatch(r'[a-z]{5,}',t) else '"'+t+'"' for t in dict.fromkeys(x.lower() for x in terms)]
-    return ' AND '.join(parts)
+    return list(dict.fromkeys(x.lower() for x in terms))
+def term_query(term):
+    return '"'+term+'"*' if re.fullmatch(r'[a-z]{5,}',term) else '"'+term+'"'
+MATCH_LABELS={'pdf':'PDF document','full_text':'Full text','summary':'Summary','snippet':'Snippet'}
+def match_page(text,terms):
+    haystack=(text or '').lower()
+    starts=[]
+    for term in terms:
+        escaped=re.escape(term)
+        pattern=r'(?<![a-z0-9])'+escaped+r'[a-z0-9]*' if re.fullmatch(r'[a-z]{5,}',term) else r'(?<![a-z0-9])'+escaped+r'(?![a-z0-9])'
+        found=re.search(pattern,haystack)
+        if found: starts.append(found.start())
+    if not starts: return None
+    index=min(starts); page=None
+    for marker in re.finditer(r'\[page (\d+)\]',haystack):
+        if marker.start()>index: break
+        page=int(marker.group(1))
+    return page
 def categories(text):
     t=re.sub(r'\s+',' ',text.lower().replace('-',' ')); found=[]
     for name,words in CATEGORIES.items():
@@ -156,7 +172,7 @@ CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, q
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
 '''
 
-SCHEMA_VERSION=2
+SCHEMA_VERSION=3
 EXTRACTION_SCHEMA=[
 '''CREATE TABLE IF NOT EXISTS publication_content(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, content_type TEXT NOT NULL CHECK(content_type IN ('snippet','summary','full_text','pdf')), content_format TEXT NOT NULL CHECK(content_format IN ('feed','html','pdf','text')), content_level TEXT NOT NULL CHECK(content_level IN ('L0','L1','L2','L3')), text_content TEXT NOT NULL DEFAULT '', origin_url TEXT NOT NULL, retrieved_at TEXT NOT NULL, content_hash TEXT, word_count INTEGER NOT NULL DEFAULT 0, extractor_version TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), error_reason TEXT NOT NULL DEFAULT '', is_truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)''',
 '''CREATE INDEX IF NOT EXISTS publication_content_article ON publication_content(article_id)''',
@@ -170,6 +186,12 @@ EXTRACTION_SCHEMA=[
 ]
 CACHE_SCHEMA=[
 '''CREATE TABLE IF NOT EXISTS publication_fetch_cache(article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, url TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', last_modified TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('completed','restricted','failed','unsupported')), reason TEXT NOT NULL DEFAULT '', retry_after REAL NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '')''',
+]
+SEARCH_SCHEMA=[
+'''CREATE VIRTUAL TABLE IF NOT EXISTS publication_content_fts USING fts5(text_content,content='publication_content',content_rowid='id')''',
+'''CREATE TRIGGER IF NOT EXISTS publication_content_insert AFTER INSERT ON publication_content BEGIN INSERT INTO publication_content_fts(rowid,text_content) VALUES(new.id,new.text_content); END''',
+'''CREATE TRIGGER IF NOT EXISTS publication_content_delete AFTER DELETE ON publication_content BEGIN INSERT INTO publication_content_fts(publication_content_fts,rowid,text_content) VALUES('delete',old.id,old.text_content); END''',
+'''CREATE TRIGGER IF NOT EXISTS publication_content_update AFTER UPDATE ON publication_content BEGIN INSERT INTO publication_content_fts(publication_content_fts,rowid,text_content) VALUES('delete',old.id,old.text_content); INSERT INTO publication_content_fts(rowid,text_content) VALUES(new.id,new.text_content); END''',
 ]
 
 class Store:
@@ -191,6 +213,9 @@ class Store:
                     self._insert_content(c,row['id'],ContentRecord('snippet','feed','L1' if text else 'L0',text,row['url'],extractor_version='legacy-feed-v0',retrieved_at=row['collected'] or stamp))
             if version<2:
                 for statement in CACHE_SCHEMA: c.execute(statement)
+            if version<3:
+                for statement in SEARCH_SCHEMA: c.execute(statement)
+                c.execute("INSERT INTO publication_content_fts(publication_content_fts) VALUES('rebuild')")
             if version<SCHEMA_VERSION: c.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
     def recover_jobs(self):
         with self.db() as c:
@@ -258,11 +283,17 @@ class Store:
         finally:
             self.refresh_state={'running':False,'message':f'Collection complete: {total} new publications, {failed} failed feeds'}; self.refresh_lock.release()
     def _filters(self,q,category,status,pinned):
-        args=[]; clauses=[]; query=''
+        args=[]; clauses=[]; terms=[]
         if q.strip():
-            query=search_query(q)
-            if not query: return None
-            clauses.append('s.id IN (SELECT a.story_id FROM articles a JOIN articles_fts f ON a.id=f.rowid WHERE articles_fts MATCH ?)');args.append(query)
+            terms=search_terms(q)
+            if not terms: return None
+            ids=self.search_article_ids(terms)
+            if ids:
+                marks=','.join('?'*len(ids))
+                clauses.append(f's.id IN (SELECT story_id FROM articles WHERE id IN ({marks}))')
+                args.extend(sorted(ids))
+            else:
+                clauses.append('0')
         if category:
             name=next((n for n in list(CATEGORIES)+['General'] if n.lower()==category.strip().lower()),None)
             if not name: raise ValueError('Invalid category')
@@ -271,20 +302,33 @@ class Store:
             if status not in ('new','reading','reviewed','archived'): raise ValueError('Invalid status')
             clauses.append('s.status=?');args.append(status)
         if pinned: clauses.append('s.pinned=1')
-        return clauses,args,query
+        return clauses,args,terms
+    def search_article_ids(self,terms):
+        found=None
+        for term in terms:
+            query=term_query(term)
+            ids={row['id'] for row in self.rows('SELECT a.id FROM articles a JOIN articles_fts ON a.id=articles_fts.rowid WHERE articles_fts MATCH ? UNION SELECT pc.article_id FROM publication_content pc JOIN publication_content_fts ON pc.id=publication_content_fts.rowid WHERE publication_content_fts MATCH ? AND pc.status=\'completed\' AND pc.content_format!=\'feed\'',(query,query))}
+            found=ids if found is None else found&ids
+            if not found: break
+        return found or set()
     def stories(self,q='',category='',status='',pinned=False,limit=250,offset=0):
         filters=self._filters(q,category,status,pinned)
         if filters is None: return []
-        clauses,args,query=filters
+        clauses,args,terms=filters
         limit=max(1,min(int(limit),250));offset=max(0,int(offset))
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
         sql='SELECT s.*,count(a.id) AS article_count, count(DISTINCT a.source_id) AS publisher_count, max(a.published) AS latest_publication, group_concat(DISTINCT a.categories) AS tags, group_concat(DISTINCT a.entities) AS indicators,(SELECT max(pc.content_level) FROM publication_content pc JOIN articles ax ON ax.id=pc.article_id WHERE ax.story_id=s.id) AS content_level FROM stories s JOIN articles a ON s.id=a.story_id'+where+' GROUP BY s.id'
-        if not query:
+        if not terms:
             results=self.rows(sql+' ORDER BY s.pinned DESC,coalesce(max(a.published),s.updated) DESC,s.id DESC LIMIT ? OFFSET ?',args+[limit,offset])
         else:
             best={}
-            for r in self.rows('SELECT a.story_id,bm25(articles_fts) AS rank FROM articles_fts JOIN articles a ON a.id=articles_fts.rowid WHERE articles_fts MATCH ?',[query]):
-                if r['story_id'] not in best or r['rank']<best[r['story_id']]:best[r['story_id']]=r['rank']
+            for term in terms:
+                query=term_query(term);term_best={}
+                for r in self.rows('SELECT a.story_id,bm25(articles_fts) AS rank FROM articles_fts JOIN articles a ON a.id=articles_fts.rowid WHERE articles_fts MATCH ?',[query]):
+                    if r['story_id'] not in term_best or r['rank']<term_best[r['story_id']]:term_best[r['story_id']]=r['rank']
+                for r in self.rows('SELECT a.story_id,bm25(publication_content_fts) AS rank FROM publication_content_fts JOIN publication_content pc ON pc.id=publication_content_fts.rowid JOIN articles a ON a.id=pc.article_id WHERE publication_content_fts MATCH ? AND pc.status=\'completed\' AND pc.content_format!=\'feed\'',[query]):
+                    if r['story_id'] not in term_best or r['rank']<term_best[r['story_id']]:term_best[r['story_id']]=r['rank']
+                for story_id,rank in term_best.items(): best[story_id]=best.get(story_id,0.0)+rank
             results=self.rows(sql,args)
             results.sort(key=lambda r:r['id'])
             results.sort(key=lambda r:r['latest_publication'] or r['updated'] or '',reverse=True)
@@ -293,6 +337,8 @@ class Store:
         for r in results:
             r['tags']=sorted(set(re.findall(r'"([^"]+)"',r['tags'] or '')));r['indicators']=sorted(set(re.findall(r'"([^"]+)"',r['indicators'] or '')))
             r['content_level']=r.get('content_level') or 'L0'
+            if terms:
+                r['match']=self.match_for(r['id'],terms)
         return results
     def story_total(self,q='',category='',status='',pinned=False):
         filters=self._filters(q,category,status,pinned)
@@ -300,6 +346,17 @@ class Store:
         clauses,args,_=filters
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
         return self.rows('SELECT count(DISTINCT s.id) AS n FROM stories s JOIN articles a ON s.id=a.story_id'+where,args)[0]['n']
+    def match_for(self,sid,terms):
+        query=' OR '.join(term_query(term) for term in terms)
+        rows=self.rows("SELECT pc.article_id,pc.content_type,pc.content_level,pc.text_content,a.title AS article_title,s.name AS publisher FROM publication_content pc JOIN publication_content_fts ON pc.id=publication_content_fts.rowid JOIN articles a ON a.id=pc.article_id JOIN sources s ON s.id=a.source_id WHERE a.story_id=? AND publication_content_fts MATCH ? AND pc.status='completed' AND pc.content_format!='feed' ORDER BY CASE pc.content_type WHEN 'pdf' THEN 1 WHEN 'full_text' THEN 2 WHEN 'summary' THEN 3 ELSE 4 END,pc.id LIMIT 1",(sid,query))
+        if rows:
+            row=rows[0]
+            return {'content_type':row['content_type'],'label':MATCH_LABELS.get(row['content_type'],row['content_type']),'content_level':row['content_level'],'page':match_page(row['text_content'],terms),'article_id':row['article_id'],'publication':row['publisher'],'title':row['article_title']}
+        rows=self.rows("SELECT a.id,a.title,s.name AS publisher FROM articles a JOIN articles_fts ON a.id=articles_fts.rowid JOIN sources s ON s.id=a.source_id WHERE a.story_id=? AND articles_fts MATCH ? ORDER BY a.id LIMIT 1",(sid,query))
+        if rows:
+            row=rows[0]
+            return {'content_type':'feed','label':'Feed content','content_level':None,'page':None,'article_id':row['id'],'publication':row['publisher'],'title':row['title']}
+        return None
     def detail(self,sid):
         story=self.rows('SELECT * FROM stories WHERE id=?',(sid,))
         if not story: raise ValueError('Story not found')
