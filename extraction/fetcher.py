@@ -28,7 +28,7 @@ PAGE_LIMIT = 5 * 1024 * 1024
 PDF_LIMIT = 25 * 1024 * 1024
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 TRANSIENT_STATUSES = (500, 502, 503, 504)
-HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.8,text/plain;q=0.5'
+HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.8,application/pdf;q=0.7,text/plain;q=0.5'
 
 
 class ResponseTooLarge(ValueError):

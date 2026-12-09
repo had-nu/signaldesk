@@ -1,0 +1,3 @@
+# Optional PDF text extraction for SignalDesk (SPEC-01).
+# Without this package the application records PDF references and continues normally.
+pypdf>=4.0,<7

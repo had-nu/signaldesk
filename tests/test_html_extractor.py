@@ -283,7 +283,7 @@ class TestHtmlExtraction(unittest.TestCase):
 
     def test_unsupported_content_type_keeps_feed_content(self):
         article_id = self.article('Feed preview')
-        result = FetchResult(True, 200, URL, {'content-type': 'application/pdf'}, b'%PDF-1.7', reason='ok')
+        result = FetchResult(True, 200, URL, {'content-type': 'application/zip'}, b'PK\x03\x04', reason='ok')
         outcome = enrich_publication(self.store, article_id, fetcher=FakeFetcher([result]))
         self.assertEqual(outcome.status, 'unsupported')
         self.assertEqual(outcome.reason, 'unsupported_content_type')

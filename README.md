@@ -12,7 +12,7 @@ Muted neutral colours, restrained sage accents, a compact sidebar and a responsi
 
 ## Run locally
 
-Requirements: Python 3.10+ with SQLite FTS5 (normally included), internet access for live feed collection, and a browser. No pip packages, containers, API keys or external AI service required.
+Requirements: Python 3.10+ with SQLite FTS5 (normally included), internet access for live feed collection, and a browser. No pip packages, containers, API keys or external AI service required for the base application; an optional package adds PDF text extraction (see below).
 
 ```bash
 cd signaldesk
@@ -60,11 +60,18 @@ The v0.2 development branch adds progressive content extraction:
 - A transactional schema migration (`PRAGMA user_version = 2`) introduces `publication_content`, `publication_documents`, extraction jobs and a retrieval cache. Existing databases migrate in place; legacy feed content is retained as an L1 snippet and is never reclassified as full text.
 - Content levels L0–L3 are stored per publication. The overview and event dialog show the best available level for each event and publication.
 - Individual publications can be enriched from the event dialog. The job preserves the feed snippet, retrieves the selected public HTML page, extracts the main article text and preserves headings and lists. Explicitly labelled summaries are stored as L2; ambiguous or paywalled extraction is partial. L3 is assigned only when the available evidence indicates a complete article.
+- Explicitly linked public PDF documents (at most five per publication) are retrieved separately, bounded by a 25 MiB response limit. Title, URL, size, page count and SHA-256 hash are recorded. A publication URL that is itself a PDF is handled the same way. Machine-readable PDFs are parsed when the optional `pypdf` dependency is installed; scanned, encrypted and unsupported documents keep their reference and reason. PDF failures never discard article content.
 - A publisher access policy rejects non-public destinations, revalidates redirects, honours `robots.txt`, applies size, time and redirect limits, and pins validated DNS answers for the HTTP client. Retrieval never bypasses authentication, paywalls or CAPTCHAs.
 - Successful responses are cached for seven days and revalidated with `ETag` and `Last-Modified`. A failed refresh leaves previously stored content available.
-- PDF retrieval, enriched search indexing and consolidated export follow in later phases of SPEC-01.
+- Enriched search indexing and consolidated export follow in later phases of SPEC-01.
 
-`SPEC-01.md` contains the full specification, roadmap and acceptance criteria. The current phase extracts public HTML only; direct PDF links are reported as unsupported until the PDF phase is implemented.
+Install the optional PDF parser to enable text extraction:
+
+```bash
+pip install -r requirements-pdf.txt
+```
+
+Without it, PDF references and hashes are still recorded and the rest of the application works normally. `SPEC-01.md` contains the full specification, roadmap and acceptance criteria.
 
 ## Design
 

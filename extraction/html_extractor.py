@@ -18,7 +18,7 @@ import re
 import threading
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from .access_policy import (
     AccessDenied,
@@ -27,9 +27,17 @@ from .access_policy import (
     is_public_ip,
     normalize_url,
 )
-from .fetcher import PAGE_LIMIT, SafeFetcher
+from .fetcher import PAGE_LIMIT, PDF_LIMIT, SafeFetcher
 from .jobs import ExtractionOptions, preserve_feed_content
 from .models import ContentRecord, ExtractionOutcome, count_words, now
+from .pdf_extractor import (
+    MAX_PDF_DOCUMENTS,
+    is_pdf,
+    looks_like_pdf_url,
+    pdf_outcome,
+    process_pdf_links,
+    store_pdf_document,
+)
 
 CACHE_TTL = 7 * 24 * 60 * 60
 ROBOTS_LIMIT = 512 * 1024
@@ -115,6 +123,7 @@ class _DocumentParser(HTMLParser):
         self.stack = [self.root]
         self.meta = {}
         self.base = ''
+        self.pdf_meta = []
         self.jsonld = []
         self.restriction_text = []
         self._skip = []
@@ -134,6 +143,11 @@ class _DocumentParser(HTMLParser):
             return
         if tag == 'base' and attrs.get('href'):
             self.base = attrs['href']
+            return
+        if tag == 'link':
+            rel = (attrs.get('rel') or '').lower().split()
+            if 'alternate' in rel and 'application/pdf' in (attrs.get('type') or '').lower() and attrs.get('href'):
+                self.pdf_meta.append(attrs['href'])
             return
         if self._skip:
             if tag not in VOID_TAGS:
@@ -512,6 +526,55 @@ def _meta_snippet(meta):
     return ''
 
 
+def _web_url(value):
+    """Return True for syntactically valid HTTP(S) URLs."""
+    try:
+        return urlsplit(value).scheme.lower() in ('http', 'https')
+    except ValueError:
+        return False
+
+
+def _pdf_links(node, base, parser, page_url=''):
+    links = []
+    seen = set()
+    for current in _walk(node):
+        if current.tag != 'a':
+            continue
+        href = str(current.attrs.get('href') or '').strip()
+        if not href:
+            continue
+        try:
+            resolved = urldefrag(urljoin(base, href))[0]
+        except ValueError:
+            continue
+        if resolved == page_url or len(resolved) > 2048:
+            continue
+        if not _web_url(resolved):
+            continue
+        if not looks_like_pdf_url(resolved) and 'application/pdf' not in str(current.attrs.get('type') or '').lower():
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        links.append((resolved, _normalise_text(_text(current))[:500]))
+        if len(links) >= MAX_PDF_DOCUMENTS:
+            return tuple(links)
+    for href in parser.pdf_meta:
+        try:
+            resolved = urldefrag(urljoin(base, str(href).strip()))[0]
+        except ValueError:
+            continue
+        if resolved == page_url or len(resolved) > 2048:
+            continue
+        if not _web_url(resolved) or resolved in seen:
+            continue
+        seen.add(resolved)
+        links.append((resolved, ''))
+        if len(links) >= MAX_PDF_DOCUMENTS:
+            break
+    return tuple(links)
+
+
 def _derived_snippet(blocks):
     candidates = [block for block in blocks if not block.startswith(('#', '- ', '> '))]
     if not candidates:
@@ -547,6 +610,7 @@ class HtmlContent:
     restricted_reason: str = ''
     truncated: bool = False
     word_count: int = 0
+    pdf_links: tuple = ()
 
 
 def parse_html(markup, url):
@@ -603,6 +667,10 @@ def parse_html(markup, url):
         level = 'L0'
 
     title = _normalise_text(article.get('headline', '')) or _normalise_text(_text(_find(parser.root, 'title') or _Node('#empty')))
+    try:
+        base = urljoin(url, parser.base) if parser.base else url
+    except ValueError:
+        base = url
     return HtmlContent(
         url=url,
         title=title[:500],
@@ -614,6 +682,7 @@ def parse_html(markup, url):
         restricted_reason=restricted_reason,
         truncated=truncated,
         word_count=count_words(text),
+        pdf_links=_pdf_links(body, base, parser, url),
     )
 
 
@@ -709,10 +778,10 @@ def _outcome(document):
     return ExtractionOutcome('completed', 'metadata_only')
 
 
-def enrich_publication(store, article_id, options=None, fetcher=None, clock=now):
-    """Preserve available feed content, then retrieve and extract public HTML."""
+def enrich_publication(store, article_id, options=None, fetcher=None, clock=now, reader_factory=None):
+    """Preserve available feed content, then retrieve and extract public HTML and PDFs."""
     options = options or ExtractionOptions()
-    rows = store.rows('SELECT id,url,body,collected FROM articles WHERE id=?', (article_id,))
+    rows = store.rows('SELECT id,title,url,body,collected FROM articles WHERE id=?', (article_id,))
     if not rows:
         raise ValueError('Article not found')
     article = rows[0]
@@ -750,8 +819,9 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now)
         conditional = {'etag': cache['etag'], 'modified': cache['last_modified']}
 
     client = fetcher or default_fetcher()
+    limit = PDF_LIMIT if looks_like_pdf_url(url) else PAGE_LIMIT
     try:
-        result = client.fetch(url, max_bytes=PAGE_LIMIT, conditional=conditional)
+        result = client.fetch(url, max_bytes=limit, conditional=conditional)
     except Exception as exc:
         store.record_fetch(article_id, url, 'failed', str(exc)[:500])
         return ExtractionOutcome('failed', 'network_error')
@@ -770,6 +840,40 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now)
         return ExtractionOutcome(status, reason)
 
     content_type = result.headers.get('content-type', '')
+    pdf_response = is_pdf(content_type, result.body)
+    if not pdf_response and len(result.body) > PAGE_LIMIT:
+        store.record_fetch(article_id, url, 'failed', 'too_large', etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type)
+        return ExtractionOutcome('failed', 'too_large')
+    if pdf_response and not options.include_pdf:
+        store.record_fetch(article_id, url, 'unsupported', 'pdf_disabled', etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type)
+        return ExtractionOutcome('unsupported', 'pdf_disabled')
+    if pdf_response:
+        try:
+            pdf = store_pdf_document(
+                store,
+                article_id,
+                result.final_url or url,
+                article['title'] or '',
+                result.body,
+                content_type,
+                reader_factory=reader_factory,
+                retrieved_at=stamp,
+            )
+        except Exception:
+            store.record_fetch(article_id, url, 'failed', 'pdf_parse_error', content_type=content_type)
+            return ExtractionOutcome('failed', 'pdf_parse_error')
+        cache_status = pdf.status if pdf.status in ('completed', 'restricted', 'unsupported') else 'failed'
+        store.record_fetch(
+            article_id,
+            url,
+            cache_status,
+            pdf.reason or pdf.status,
+            etag=result.headers.get('etag', ''),
+            last_modified=result.headers.get('last-modified', ''),
+            content_type=content_type,
+        )
+        return pdf_outcome(pdf)
+
     if not _is_html(content_type, result.body):
         store.record_fetch(article_id, url, 'unsupported', 'unsupported_content_type', etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type)
         return ExtractionOutcome('unsupported', 'unsupported_content_type')
@@ -781,7 +885,24 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now)
         return ExtractionOutcome('failed', 'parse_error')
 
     _store_document(store, article_id, document, stamp)
+    pdf_results = ()
+    if options.include_pdf and document.pdf_links:
+        try:
+            pdf_results = process_pdf_links(
+                store,
+                article_id,
+                document.pdf_links,
+                client,
+                options,
+                reader_factory=reader_factory,
+                retrieved_at=stamp,
+            )
+        except Exception:
+            pdf_results = ()
+
     outcome = _outcome(document)
+    if document.level != 'L3' and any(pdf.status == 'completed' for _, pdf in pdf_results):
+        outcome = ExtractionOutcome('completed', 'pdf_text_extracted')
     cache_status = 'restricted' if document.restricted_reason else 'completed'
     store.record_fetch(article_id, url, cache_status, document.restricted_reason or outcome.reason, etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type)
     return outcome

@@ -336,6 +336,11 @@ class Store:
         return rows
     def documents(self,article_id):
         return self.rows('SELECT * FROM publication_documents WHERE article_id=? ORDER BY id',(int(article_id),))
+    def document_for(self,article_id,url):
+        try: url=canonical_url(url)
+        except ValueError: return None
+        rows=self.rows('SELECT * FROM publication_documents WHERE article_id=? AND url=?',(int(article_id),url))
+        return rows[0] if rows else None
     def article_content(self,article_id):
         rows=self.rows('SELECT a.*,s.name AS publisher,s.kind,s.reliability FROM articles a JOIN sources s ON s.id=a.source_id WHERE a.id=?',(int(article_id),))
         if not rows: raise ValueError('Article not found')
