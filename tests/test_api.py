@@ -35,6 +35,43 @@ class TestAPI(unittest.TestCase):
         body,headers=self.request('/api/stories?limit=2&offset=2');self.assertEqual(len(json.loads(body)),1)
         with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/stories?limit=abc');self.assertEqual(e.exception.code,400)
 
+    def test_selection_resolves_filtered_events_across_pagination(self):
+        selection=self.get('/api/stories/selection?limit=2')
+        self.assertEqual(selection['total'],3)
+        self.assertEqual(selection['events'],2)
+        self.assertEqual(selection['limit'],2)
+        self.assertTrue(selection['truncated'])
+        self.assertEqual(selection['publications'],sum(item['article_count'] for item in selection['items']))
+        self.assertEqual(len({item['id'] for item in selection['items']}),2)
+        self.assertTrue(all(item['title'] for item in selection['items']))
+        full=self.get('/api/stories/selection?limit=999')
+        self.assertEqual(full['limit'],200)
+        self.assertEqual(full['events'],3)
+        self.assertEqual(full['publications'],4)
+        self.assertFalse(full['truncated'])
+        filtered=self.get('/api/stories/selection?q=CVE-2099-1234')
+        self.assertEqual(filtered['events'],1)
+        self.assertEqual(filtered['publications'],2)
+        with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/stories/selection?category=Bogus')
+        self.assertEqual(e.exception.code,400)
+        with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/stories/selection?limit=abc')
+        self.assertEqual(e.exception.code,400)
+
+    def test_bulk_extraction_uses_the_selection_snapshot(self):
+        import time
+        selection=self.get('/api/stories/selection')
+        story_ids=[item['id'] for item in selection['items']]
+        job=self.post('/api/extraction/jobs',{'story_ids':story_ids})
+        self.assertEqual(job['progress']['total'],selection['publications'])
+        for _ in range(100):
+            job=self.get('/api/extraction/jobs/'+job['job_id'])
+            if job['state'] in ('completed','failed','cancelled'):break
+            time.sleep(.02)
+        self.assertEqual(job['state'],'completed')
+        self.assertEqual(job['progress']['completed'],selection['publications'])
+        self.assertEqual(len(job['items']),selection['publications'])
+        self.assertTrue(all(item['publisher'] for item in job['items']))
+
     def test_refresh_mocked_feed(self):
         import time
         self.post('/api/sources',{'name':'Fixture','url':'https://example.com/feed','kind':'Test','reliability':'F'})

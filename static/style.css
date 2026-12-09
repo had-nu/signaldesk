@@ -89,6 +89,23 @@ small,.muted { color: var(--muted); }
 .feed { display: grid; gap: 8px; }
 #story-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: stretch; gap: 9px; }
 .story { display: flex; flex-direction: column; justify-content: space-between; width: 100%; text-align: left; padding: 12px 14px; min-width: 0; background: var(--panel); border-radius: var(--radius); border: 1px solid var(--line); }
+.story-card { position: relative; display: flex; min-width: 0; }
+.story-card .story { flex: 1; padding-left: 38px; }
+.story-select { position: absolute; left: 11px; top: 12px; z-index: 1; display: block; }
+.story-select input { width: auto; }
+.bulk-bar { display: grid; gap: 8px; margin-bottom: 12px; }
+.bulk-bar:empty { display: none; }
+.bulk-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.bulk-options { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.selection-chips { display: flex; gap: 4px; flex-wrap: wrap; max-height: 92px; overflow: auto; }
+.selection-chip { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 8px; background: var(--panel2); display: flex; gap: 4px; align-items: center; max-width: 100%; }
+.selection-chip button { border: 0; background: transparent; padding: 0 4px; color: var(--muted); line-height: 1; }
+.job-panel { display: grid; gap: 6px; }
+.job-progress { margin: 4px 0 2px; }
+.job-item { display: flex; gap: 8px; align-items: flex-start; padding: 7px 0; border-top: 1px solid var(--line); }
+.job-item:first-of-type { border-top: 0; }
+.job-item .badges { flex: none; }
+.full-row { grid-column: 1 / -1; }
 .story:hover { border-color: var(--line-strong); background: var(--panel2); }
 .story h3 { margin: 8px 0 10px; font-weight: 570; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
 .story .rowline { width: 100%; }

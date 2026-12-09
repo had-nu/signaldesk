@@ -346,6 +346,11 @@ class Store:
         clauses,args,_=filters
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
         return self.rows('SELECT count(DISTINCT s.id) AS n FROM stories s JOIN articles a ON s.id=a.story_id'+where,args)[0]['n']
+    def story_selection(self,q='',category='',status='',pinned=False,limit=200):
+        limit=max(1,min(int(limit),200))
+        items=self.stories(q,category,status,pinned,limit=limit,offset=0)
+        total=self.story_total(q,category,status,pinned)
+        return {'items':[{'id':row['id'],'title':row['title'],'article_count':row['article_count']} for row in items],'events':len(items),'publications':sum(int(row['article_count'] or 0) for row in items),'total':total,'limit':limit,'truncated':total>len(items)}
     def match_for(self,sid,terms):
         query=' OR '.join(term_query(term) for term in terms)
         rows=self.rows("SELECT pc.article_id,pc.content_type,pc.content_level,pc.text_content,a.title AS article_title,s.name AS publisher FROM publication_content pc JOIN publication_content_fts ON pc.id=publication_content_fts.rowid JOIN articles a ON a.id=pc.article_id JOIN sources s ON s.id=a.source_id WHERE a.story_id=? AND publication_content_fts MATCH ? AND pc.status='completed' AND pc.content_format!='feed' ORDER BY CASE pc.content_type WHEN 'pdf' THEN 1 WHEN 'full_text' THEN 2 WHEN 'summary' THEN 3 ELSE 4 END,pc.id LIMIT 1",(sid,query))
@@ -457,7 +462,7 @@ class Store:
         job=rows[0];job['job_id']=f'JOB-{job["id"]:06d}';job['force_refresh']=bool(job['force_refresh']);job['include_pdf']=bool(job['include_pdf'])
         counts={row['status']:row['n'] for row in self.rows('SELECT status,count(*) AS n FROM extraction_job_items WHERE job_id=? GROUP BY status',(int(job_id),))}
         job['progress']={'total':job['total'],'completed':counts.get('completed',0),'restricted':counts.get('restricted',0),'failed':counts.get('failed',0),'unsupported':counts.get('unsupported',0),'cancelled':counts.get('cancelled',0),'pending':counts.get('pending',0),'extracting':counts.get('extracting',0)}
-        job['items']=self.rows('SELECT i.article_id,i.status,i.reason,i.updated,a.title FROM extraction_job_items i JOIN articles a ON a.id=i.article_id WHERE i.job_id=? ORDER BY i.id',(int(job_id),))
+        job['items']=self.rows('SELECT i.article_id,i.status,i.reason,i.updated,a.title,s.name AS publisher FROM extraction_job_items i JOIN articles a ON a.id=i.article_id JOIN sources s ON s.id=a.source_id WHERE i.job_id=? ORDER BY i.id',(int(job_id),))
         return job
     def job_state(self,job_id):
         rows=self.rows('SELECT state FROM extraction_jobs WHERE id=?',(int(job_id),))

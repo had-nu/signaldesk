@@ -46,6 +46,9 @@ def handler(store,port,extraction=None):
                 if p=='/api/stories':
                     args=(q.get('q',''),q.get('category',''),q.get('status',''),q.get('pinned')=='1')
                     self.send_payload(store.stories(*args,limit=int(q.get('limit',250)),offset=int(q.get('offset',0))),extra={'X-Total-Count':str(store.story_total(*args))})
+                elif p=='/api/stories/selection':
+                    args=(q.get('q',''),q.get('category',''),q.get('status',''),q.get('pinned')=='1')
+                    self.send_payload(store.story_selection(*args,limit=int(q.get('limit',200))))
                 elif p=='/api/sources': self.send_payload(store.rows('SELECT id,name,url,kind,reliability,notes,enabled,last_attempt,last_success,error,(SELECT count(*) FROM articles a WHERE a.source_id=s.id) AS articles FROM sources s ORDER BY name'))
                 elif p=='/api/watches':
                     rows=store.rows('SELECT * FROM watches ORDER BY id DESC')
