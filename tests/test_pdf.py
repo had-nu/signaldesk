@@ -267,6 +267,30 @@ class PdfExtractionTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(self.store.documents(article_id), [])
 
+    def test_enabling_pdf_after_html_only_run_performs_document_pass(self):
+        article_id = self.article('')
+        first = FakeFetcher([response(html_with_pdf_link())])
+        enrich_publication(self.store, article_id, options=ExtractionOptions(include_pdf=False), fetcher=first)
+        self.assertEqual(len(first.calls), 1)
+        self.assertEqual(self.store.documents(article_id), [])
+        self.assertFalse(self.store.fetch_cache(article_id, URL)['documents_checked'])
+
+        second = FakeFetcher([
+            response(html_with_pdf_link()),
+            response(PDF_BODY, headers={'content-type': 'application/pdf'}, url=PDF_URL),
+        ])
+        outcome = enrich_publication(self.store, article_id, options=ExtractionOptions(include_pdf=True), fetcher=second, reader_factory=reader_factory())
+        self.assertEqual(outcome.status, 'completed')
+        self.assertEqual([call[0] for call in second.calls], [URL, PDF_URL])
+        self.assertIsNone(second.calls[0][1].get('conditional'))
+        self.assertEqual(self.store.documents(article_id)[0]['extraction_status'], 'completed')
+        self.assertTrue(self.store.fetch_cache(article_id, URL)['documents_checked'])
+
+        third = FakeFetcher([])
+        outcome = enrich_publication(self.store, article_id, options=ExtractionOptions(include_pdf=True), fetcher=third)
+        self.assertEqual(outcome.reason, 'cached')
+        self.assertEqual(third.calls, [])
+
     def test_direct_pdf_is_not_downloaded_when_pdf_is_disabled(self):
         article_id = self.article('', url=PDF_URL, title='Direct report')
         fake = FakeFetcher([response(PDF_BODY, headers={'content-type': 'application/pdf'}, url=PDF_URL)])

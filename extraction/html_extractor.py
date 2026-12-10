@@ -621,7 +621,7 @@ def parse_html(markup, url):
     body = _find(parser.root, 'body') or parser.root
     article = _json_article(parser.jsonld)
     restricted_reason, marker = _detect_restriction(parser, body)
-    summary = _summary_text(body)
+    summary = '' if restricted_reason in ('authentication_required', 'captcha') else _summary_text(body)
     candidate, kind = _main_candidate(body)
     blocks = _blocks(candidate)
     text = '\n\n'.join(blocks).strip()
@@ -634,7 +634,10 @@ def parse_html(markup, url):
         text = '\n\n'.join(blocks).strip()
         truncated = cut
 
-    json_body = _json_body(article.get('articleBody', ''))
+    # A detected access restriction takes precedence over JSON-LD metadata.
+    # Some publishers embed the subscriber-only body in articleBody even though
+    # the visible page is gated; using it would bypass the paywall.
+    json_body = '' if restricted_reason else _json_body(article.get('articleBody', ''))
     if json_body and count_words(json_body) >= max(80, int(count_words(text) * 0.6)):
         text = json_body
         truncated = False
@@ -748,7 +751,7 @@ def _store_document(store, article_id, document, stamp):
         store.add_content(article_id, ContentRecord('summary', 'html', 'L2', document.summary, document.url, extractor_version='html-summary-v1', retrieved_at=stamp))
     if document.text:
         status = 'restricted' if document.restricted_reason else 'completed'
-        store.add_content(article_id, ContentRecord('full_text', 'html', document.level, document.text, document.url, status=status, error_reason=document.restricted_reason, is_truncated=document.truncated, extractor_version='html-v1', retrieved_at=stamp))
+        store.add_content(article_id, ContentRecord('full_text', 'html', document.level, document.text, document.url, status=status, error_reason=document.restricted_reason, is_truncated=document.truncated, extractor_version='html-v2', retrieved_at=stamp))
     if not feed_snippet and document.snippet:
         store.add_content(article_id, ContentRecord('snippet', 'html', 'L1', document.snippet, document.url, extractor_version='html-excerpt-v1', retrieved_at=stamp))
 
@@ -759,9 +762,15 @@ def _preserve_feed_full_text(store, article_id, article, stamp):
         record['content_type'] == 'snippet' and record['extractor_version'] == 'legacy-feed-v0'
         for record in contents
     )
+    explicit_full = any(
+        record['content_type'] == 'snippet'
+        and record['content_format'] == 'feed'
+        and record['extractor_version'] == 'feed-full-v1'
+        for record in contents
+    )
     body = (article['body'] or '').strip()
-    if not legacy and count_words(body) >= 400:
-        store.add_content(article_id, ContentRecord('full_text', 'feed', 'L3', body, article['url'], extractor_version='feed-fulltext-v1', retrieved_at=article['collected'] or stamp))
+    if explicit_full and not legacy and body:
+        store.add_content(article_id, ContentRecord('full_text', 'feed', 'L3', body, article['url'], extractor_version='feed-fulltext-v2', retrieved_at=article['collected'] or stamp))
 
 
 def _outcome(document):
@@ -810,12 +819,14 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
             retry_at = fetched + dt.timedelta(seconds=float(cache['retry_after'] or 0))
             if reference is not None and reference < retry_at:
                 return ExtractionOutcome('restricted', 'rate_limited')
-        if cache['status'] == 'completed' and fetched is not None and not options.force_refresh:
+        documents_checked = bool(cache.get('documents_checked'))
+        cache_complete = not options.include_pdf or documents_checked
+        if cache_complete and cache['status'] == 'completed' and fetched is not None and not options.force_refresh:
             if reference is not None and (reference - fetched).total_seconds() < CACHE_TTL:
                 return ExtractionOutcome('completed', 'cached')
 
     conditional = None
-    if cache is not None and cache['status'] == 'completed':
+    if cache is not None and cache['status'] == 'completed' and (not options.include_pdf or bool(cache.get('documents_checked'))):
         conditional = {'etag': cache['etag'], 'modified': cache['last_modified']}
 
     client = fetcher or default_fetcher()
@@ -828,7 +839,7 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
 
     if result.not_modified:
         if cache is not None and cache['status'] == 'completed':
-            store.record_fetch(article_id, url, 'completed', 'cached_revalidated', etag=result.headers.get('etag', cache['etag']), last_modified=result.headers.get('last-modified', cache['last_modified']), content_type=cache.get('content_type', ''))
+            store.record_fetch(article_id, url, 'completed', 'cached_revalidated', etag=result.headers.get('etag', cache['etag']), last_modified=result.headers.get('last-modified', cache['last_modified']), content_type=cache.get('content_type', ''), documents_checked=bool(cache.get('documents_checked')))
             return ExtractionOutcome('completed', 'cached_revalidated')
         store.record_fetch(article_id, url, 'failed', 'not_modified_without_cache')
         return ExtractionOutcome('failed', 'not_modified_without_cache')
@@ -871,6 +882,7 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
             etag=result.headers.get('etag', ''),
             last_modified=result.headers.get('last-modified', ''),
             content_type=content_type,
+            documents_checked=True,
         )
         return pdf_outcome(pdf)
 
@@ -886,6 +898,7 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
 
     _store_document(store, article_id, document, stamp)
     pdf_results = ()
+    documents_checked = bool(options.include_pdf and not document.pdf_links)
     if options.include_pdf and document.pdf_links:
         try:
             pdf_results = process_pdf_links(
@@ -897,6 +910,7 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
                 reader_factory=reader_factory,
                 retrieved_at=stamp,
             )
+            documents_checked = True
         except Exception:
             pdf_results = ()
 
@@ -904,5 +918,5 @@ def enrich_publication(store, article_id, options=None, fetcher=None, clock=now,
     if document.level != 'L3' and any(pdf.status == 'completed' for _, pdf in pdf_results):
         outcome = ExtractionOutcome('completed', 'pdf_text_extracted')
     cache_status = 'restricted' if document.restricted_reason else 'completed'
-    store.record_fetch(article_id, url, cache_status, document.restricted_reason or outcome.reason, etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type)
+    store.record_fetch(article_id, url, cache_status, document.restricted_reason or outcome.reason, etag=result.headers.get('etag', ''), last_modified=result.headers.get('last-modified', ''), content_type=content_type, documents_checked=documents_checked)
     return outcome

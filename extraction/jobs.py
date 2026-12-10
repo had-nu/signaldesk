@@ -35,6 +35,14 @@ def preserve_feed_content(store, article_id, options=None):
     if not rows:
         raise ValueError('Article not found')
     article = rows[0]
+    existing = [
+        record for record in store.contents(article_id)
+        if record['content_type'] == 'snippet'
+        and record['content_format'] == 'feed'
+        and (record['text_content'] or '').strip()
+    ]
+    if existing:
+        return ExtractionOutcome('completed', 'feed_snippet_preserved')
     text = (article['body'] or '').strip()
     if text:
         record = ContentRecord('snippet', 'feed', 'L1', text, article['url'], extractor_version='feed-v1', retrieved_at=article['collected'] or now())

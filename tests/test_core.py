@@ -5,6 +5,7 @@ from core import Store, parse_feed, canonical_url, validate_public, extract, now
 
 RSS=b'''<rss version="2.0"><channel><title>Test</title><item><title>Fictional gateway vulnerability CVE-2099-1234</title><link>https://example.com/post?utm_source=rss</link><description><![CDATA[<p>Test excerpt</p><script>not executable</script>]]></description><pubDate>Tue, 08 Dec 2026 10:30:00 GMT</pubDate></item></channel></rss>'''
 ATOM=b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Fictional test</title><link href="https://example.com/atom"/><updated>2026-12-08T09:00:00Z</updated><summary>Excerpt</summary></entry></feed>'''
+FULLRSS=b'''<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Test</title><item><title>Fictional full article</title><link>https://example.com/full</link><description>Short teaser</description><content:encoded><![CDATA[<p>Full publisher body for the controlled fixture.</p>]]></content:encoded><pubDate>Tue, 08 Dec 2026 10:30:00 GMT</pubDate></item></channel></rss>'''
 
 class TestCore(unittest.TestCase):
     def setUp(self):
@@ -12,7 +13,9 @@ class TestCore(unittest.TestCase):
         self.s1=self.store.add_source({'name':'A','url':'https://example.com/feed','reliability':'F'});self.s2=self.store.add_source({'name':'B','url':'https://example.org/feed','reliability':'F'})
     def tearDown(self):self.temp.cleanup()
     def test_parse(self):
-        a=list(parse_feed(RSS,'https://example.com'))[0];self.assertEqual(a['url'],'https://example.com/post'); self.assertEqual(a['text'],'Test excerpt');self.assertIn('2026-12-08',a['published']);self.assertEqual(list(parse_feed(ATOM,'https://example.com'))[0]['url'],'https://example.com/atom');self.assertEqual(extract(a['title']),['CVE-2099-1234'])
+        a=list(parse_feed(RSS,'https://example.com'))[0];self.assertEqual(a['url'],'https://example.com/post'); self.assertEqual(a['text'],'Test excerpt');self.assertIn('2026-12-08',a['published']);self.assertFalse(a['full_content']);self.assertEqual(list(parse_feed(ATOM,'https://example.com'))[0]['url'],'https://example.com/atom');self.assertFalse(list(parse_feed(ATOM,'https://example.com'))[0]['full_content']);self.assertEqual(extract(a['title']),['CVE-2099-1234'])
+    def test_parse_marks_explicit_full_content_only(self):
+        a=list(parse_feed(FULLRSS,'https://example.com'))[0];self.assertTrue(a['full_content']);self.assertEqual(a['text'],'Full publisher body for the controlled fixture.');self.assertNotIn('Short teaser',a['text'])
     def test_dedup_clusters_preserve_provenance(self):
         a=list(parse_feed(RSS,'https://example.com'))[0];self.assertEqual(self.store.ingest(self.s1,[a]),1);self.assertEqual(self.store.ingest(self.s1,[a]),0);b=dict(a,url='https://example.org/second'); self.store.ingest(self.s2,[b]);result=self.store.stories('CVE-2099-1234');self.assertEqual(len(result),1);self.assertEqual(result[0]['article_count'],2);self.assertEqual(result[0]['publisher_count'],2);self.assertEqual(len(self.store.detail(result[0]['id'])['articles']),2)
     def test_distinct_cves_are_not_merged_by_boilerplate_body(self):

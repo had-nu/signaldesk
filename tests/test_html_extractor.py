@@ -91,8 +91,8 @@ class TestHtmlExtraction(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def article(self, text='', url=URL, title='Fixture article'):
-        self.store.ingest(self.source, [{'title': title, 'url': url, 'text': text, 'published': None}])
+    def article(self, text='', url=URL, title='Fixture article', full_content=False):
+        self.store.ingest(self.source, [{'title': title, 'url': url, 'text': text, 'published': None, 'full_content': full_content}])
         return self.store.rows('SELECT id FROM articles WHERE url=?', (url,))[0]['id']
 
     def records(self, article_id, content_type=None, content_format=None):
@@ -189,6 +189,28 @@ class TestHtmlExtraction(unittest.TestCase):
         self.assertEqual(outcome.reason, 'authentication_required')
         self.assertEqual(self.records(article_id, 'full_text'), [])
         self.assertEqual(self.records(article_id, 'snippet', 'feed')[0]['content_level'], 'L1')
+
+    def test_restriction_prevents_json_ld_body_from_bypassing_paywall(self):
+        article_id = self.article('Feed preview for a gated article')
+        hidden = ' '.join(['Subscriber-only JSON-LD sentence that must never be stored.'] * 30)
+        markup = f'''<html><head><script type="application/ld+json">{{
+          "@type": "NewsArticle",
+          "headline": "Metered JSON-LD fixture",
+          "articleBody": "{hidden}"
+        }}</script></head><body><article><h1>Metered JSON-LD fixture</h1>
+        <p>This public preview describes a fictional incident and the first containment steps.</p>
+        <p>The second public paragraph explains how analysts isolated the affected server.</p>
+        <p>Subscribe to continue reading this article.</p>
+        </article></body></html>'''
+        outcome = enrich_publication(self.store, article_id, fetcher=FakeFetcher([response(markup)]))
+        self.assertEqual(outcome.status, 'restricted')
+        self.assertEqual(outcome.reason, 'subscription_paywall')
+
+        full = self.records(article_id, 'full_text', 'html')[0]
+        self.assertEqual(full['status'], 'restricted')
+        self.assertIn('public preview describes', full['text_content'])
+        self.assertNotIn('Subscriber-only JSON-LD', full['text_content'])
+        self.assertNotIn('Subscriber-only JSON-LD', str(self.store.contents(article_id)))
 
     def test_json_ld_article_body_is_preferred(self):
         article_id = self.article('')
@@ -309,17 +331,26 @@ class TestHtmlExtraction(unittest.TestCase):
         self.assertNotIn('alert', document.text)
         self.assertNotIn('background:red', document.text)
 
-    def test_large_feed_article_is_retained_when_html_is_restricted(self):
+    def test_explicit_feed_full_text_is_retained_when_html_is_restricted(self):
         body = ' '.join(['Fictional feed sentence for extraction coverage.'] * 80)
-        article_id = self.article(body)
+        article_id = self.article(body, full_content=True)
         forbidden = FetchResult(False, 403, URL, {'content-type': 'text/html'}, reason='access_forbidden', restricted=True)
         outcome = enrich_publication(self.store, article_id, fetcher=FakeFetcher([forbidden]))
         self.assertEqual(outcome.status, 'restricted')
         data = self.store.article_content(article_id)
         self.assertEqual(data['content_level'], 'L3')
         feed = self.records(article_id, 'full_text', 'feed')[0]
-        self.assertEqual(feed['extractor_version'], 'feed-fulltext-v1')
+        self.assertEqual(feed['extractor_version'], 'feed-fulltext-v2')
         self.assertEqual(self.records(article_id, 'snippet', 'feed')[0]['content_level'], 'L1')
+
+    def test_long_feed_description_is_not_classified_as_full_text(self):
+        body = ' '.join(['A long publisher description is still only a snippet.'] * 80)
+        article_id = self.article(body)
+        forbidden = FetchResult(False, 403, URL, {'content-type': 'text/html'}, reason='access_forbidden', restricted=True)
+        outcome = enrich_publication(self.store, article_id, fetcher=FakeFetcher([forbidden]))
+        self.assertEqual(outcome.status, 'restricted')
+        self.assertEqual(self.records(article_id, 'full_text'), [])
+        self.assertEqual(self.store.article_content(article_id)['content_level'], 'L1')
 
     def test_legacy_feed_content_is_not_reclassified_as_full_text(self):
         body = ' '.join(['Legacy feed sentence that must remain a snippet.'] * 80)

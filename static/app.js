@@ -19,7 +19,15 @@ function renderAcquisition(article,best,onlyIssues){
  if(!records.length)return '';
  const notable=records.some(record=>record.status!=='completed'||record.is_truncated);
  if(!onlyIssues&&records.length<=1&&!notable)return '';
- return `<details class="acquisition-trail"><summary>${onlyIssues?'Acquisition issues':'Acquisition records'} (${records.length})</summary>${records.map(record=>{const text=(record.text_content||'').trim(),shown=best&&record.id===best.id;return `<div class="content-record"><div class="rowline"><div class="badges">${badge(contentLabel(record))}${levelBadge(record.content_level)}${badge(record.status,record.status==='completed'?'ok':'warn')}${record.error_reason?badge(record.error_reason,'warn'):''}${record.is_truncated?badge('Truncated','warn'):''}</div><span class="secondary">${esc(record.word_count)} words</span></div>${text&&!shown?`<details><summary>View ${esc(contentLabel(record).toLowerCase())}</summary>${contentBody(text,contentLabel(record).toLowerCase())}</details>`:shown?'<p class="hint">Shown above as the primary content.</p>':''}<p class="hint">${esc(record.origin_url)} · ${esc(record.extractor_version)} · ${esc(record.content_hash||'No text hash')}</p></div>`;}).join('')}</details>`;
+ const seen=new Set(best?[contentKey(best)]:[]);
+ const rows=records.map(record=>{
+  const text=(record.text_content||'').trim(),shown=!!best&&record.id===best.id,key=contentKey(record);
+  const duplicate=!shown&&seen.has(key);
+  if(text&&!shown)seen.add(key);
+  const hint=shown?'<p class="hint">Shown above as the primary content.</p>':duplicate?'<p class="hint">Identical to another representation in this publication; the text is not repeated.</p>':'';
+  return `<div class="content-record"><div class="rowline"><div class="badges">${badge(contentLabel(record))}${levelBadge(record.content_level)}${badge(record.status,record.status==='completed'?'ok':'warn')}${record.error_reason?badge(record.error_reason,'warn'):''}${record.is_truncated?badge('Truncated','warn'):''}</div><span class="secondary">${esc(record.word_count)} words</span></div>${text&&!shown&&!duplicate?`<details><summary>View ${esc(contentLabel(record).toLowerCase())}</summary>${contentBody(text,contentLabel(record).toLowerCase())}</details>`:hint}<p class="hint">${esc(record.origin_url)} · ${esc(record.extractor_version)} · ${esc(record.content_hash||'No text hash')}</p></div>`;
+ });
+ return `<details class="acquisition-trail"><summary>${onlyIssues?'Acquisition issues':'Acquisition records'} (${records.length})</summary>${rows.join('')}</details>`;
 }
 function renderPublicationContent(article,seen){
  const best=bestContent(article.contents),fallback=(article.body||'').trim(),text=(best?best.text_content:fallback)||'';

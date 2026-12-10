@@ -94,7 +94,9 @@ def parse_feed(data,base):
     result=[]
     if data.lstrip().startswith(b'{'):
         for x in json.loads(data).get('items',[])[:500]:
-            result.append((x.get('title',''),x.get('url') or x.get('external_url') or '',x.get('content_text') or x.get('content_html') or x.get('summary') or '',x.get('date_published') or x.get('date_modified'),str(x.get('id',''))))
+            content=x.get('content_text') or x.get('content_html') or ''
+            body=content or x.get('summary') or ''
+            result.append((x.get('title',''),x.get('url') or x.get('external_url') or '',body,x.get('date_published') or x.get('date_modified'),str(x.get('id','')),bool(str(content).strip())))
     else:
         if re.search(br'<!\s*(DOCTYPE|ENTITY)',data,re.I): raise ValueError('DTD/entity declarations are not accepted')
         root=ET.fromstring(data)
@@ -108,13 +110,20 @@ def parse_feed(data,base):
             link=''
             for child in e:
                 if tag(child)=='link' and child.attrib.get('rel','alternate')=='alternate': link=child.attrib.get('href') or child.text or ''; break
-            result.append((value(e,'title'),link,value(e,'encoded','content','description','summary'),value(e,'pubDate','published','updated','date'),value(e,'guid','id')))
-    for title,url,body,date,guid in result:
+            body=value(e,'encoded')
+            full_content=bool(body.strip())
+            if not full_content:
+                body=value(e,'content')
+                full_content=bool(body.strip())
+            if not full_content:
+                body=value(e,'description','summary')
+            result.append((value(e,'title'),link,body,value(e,'pubDate','published','updated','date'),value(e,'guid','id'),full_content))
+    for title,url,body,date,guid,full_content in result:
         title=clean(title)[:500]; body=clean(body)[:30000]
         if not title or not url: continue
         try: url=canonical_url(urllib.parse.urljoin(base,url))
         except ValueError: continue
-        yield {'title':title,'url':url,'text':body,'published':parsed_date(date),'guid':guid}
+        yield {'title':title,'url':url,'text':body,'published':parsed_date(date),'guid':guid,'full_content':bool(full_content and body)}
 
 def tokens(text): return set(re.findall(r'[a-z0-9][a-z0-9_.-]{2,}',text.lower()))-STOP
 IDENT=re.compile(r'\b(?:CVE-\d{4}-\d{4,}|(?:T\d{4}(?:\.\d{3})?|G\d{4}|S\d{4}|TA\d{4}))\b',re.I)
@@ -172,7 +181,7 @@ CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, q
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), article_id INTEGER REFERENCES articles(id), claim TEXT NOT NULL, assessment TEXT NOT NULL DEFAULT 'Unverified', notes TEXT DEFAULT '', created TEXT NOT NULL);
 '''
 
-SCHEMA_VERSION=3
+SCHEMA_VERSION=4
 EXTRACTION_SCHEMA=[
 '''CREATE TABLE IF NOT EXISTS publication_content(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, content_type TEXT NOT NULL CHECK(content_type IN ('snippet','summary','full_text','pdf')), content_format TEXT NOT NULL CHECK(content_format IN ('feed','html','pdf','text')), content_level TEXT NOT NULL CHECK(content_level IN ('L0','L1','L2','L3')), text_content TEXT NOT NULL DEFAULT '', origin_url TEXT NOT NULL, retrieved_at TEXT NOT NULL, content_hash TEXT, word_count INTEGER NOT NULL DEFAULT 0, extractor_version TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','extracting','completed','restricted','failed','unsupported','cancelled')), error_reason TEXT NOT NULL DEFAULT '', is_truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)''',
 '''CREATE INDEX IF NOT EXISTS publication_content_article ON publication_content(article_id)''',
@@ -185,7 +194,7 @@ EXTRACTION_SCHEMA=[
 '''CREATE INDEX IF NOT EXISTS extraction_job_items_job ON extraction_job_items(job_id,status)''',
 ]
 CACHE_SCHEMA=[
-'''CREATE TABLE IF NOT EXISTS publication_fetch_cache(article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, url TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', last_modified TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('completed','restricted','failed','unsupported')), reason TEXT NOT NULL DEFAULT '', retry_after REAL NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '')''',
+'''CREATE TABLE IF NOT EXISTS publication_fetch_cache(article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, url TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', last_modified TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('completed','restricted','failed','unsupported')), reason TEXT NOT NULL DEFAULT '', retry_after REAL NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '', documents_checked INTEGER NOT NULL DEFAULT 0)''',
 ]
 SEARCH_SCHEMA=[
 '''CREATE VIRTUAL TABLE IF NOT EXISTS publication_content_fts USING fts5(text_content,content='publication_content',content_rowid='id')''',
@@ -216,6 +225,17 @@ class Store:
             if version<3:
                 for statement in SEARCH_SCHEMA: c.execute(statement)
                 c.execute("INSERT INTO publication_content_fts(publication_content_fts) VALUES('rebuild')")
+            if version<4:
+                columns={row[1] for row in c.execute('PRAGMA table_info(publication_fetch_cache)')}
+                if 'documents_checked' not in columns:
+                    c.execute('ALTER TABLE publication_fetch_cache ADD COLUMN documents_checked INTEGER NOT NULL DEFAULT 0')
+                # Earlier releases treated feed length as evidence of a complete
+                # article. Retain the text but describe it conservatively.
+                c.execute("UPDATE publication_content SET content_level='L2' WHERE content_type='full_text' AND content_format='feed' AND extractor_version='feed-fulltext-v1'")
+                # The earlier HTML extractor could replace a public preview with
+                # subscriber-only JSON-LD text on restricted pages. That
+                # provenance cannot be recovered, so remove those bodies.
+                c.execute("DELETE FROM publication_content WHERE content_type='full_text' AND content_format='html' AND status='restricted' AND extractor_version='html-v1'")
             if version<SCHEMA_VERSION: c.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
     def recover_jobs(self):
         with self.db() as c:
@@ -265,7 +285,8 @@ class Store:
                 if not sid: sid=c.execute('INSERT INTO stories(title,created,updated,demo) VALUES(?,?,?,?)',(a['title'],stamp,stamp,int(demo))).lastrowid
                 article_id=c.execute('INSERT INTO articles(source_id,story_id,title,url,body,published,collected,hash,entities,categories,reason,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(source_id,sid,a['title'],a['url'],a['text'],a.get('published'),stamp,h,json.dumps(ent),json.dumps(cat),reason,int(demo))).lastrowid
                 text=(a['text'] or '').strip()
-                self._insert_content(c,article_id,ContentRecord('snippet','feed','L1' if text else 'L0',text,a['url'],extractor_version='feed-v1',retrieved_at=stamp))
+                version='feed-full-v1' if a.get('full_content') and text else 'feed-v1'
+                self._insert_content(c,article_id,ContentRecord('snippet','feed','L1' if text else 'L0',text,a['url'],extractor_version=version,retrieved_at=stamp))
                 c.execute('UPDATE stories SET updated=? WHERE id=?',(stamp,sid)); added+=1
         return added
     def refresh(self):
@@ -418,11 +439,11 @@ class Store:
         except ValueError: return None
         rows=self.rows('SELECT * FROM publication_fetch_cache WHERE article_id=? AND url=?',(int(article_id),url))
         return rows[0] if rows else None
-    def record_fetch(self,article_id,url,status,reason='',etag='',last_modified='',retry_after=0,content_type=''):
+    def record_fetch(self,article_id,url,status,reason='',etag='',last_modified='',retry_after=0,content_type='',documents_checked=False):
         if status not in ('completed','restricted','failed','unsupported'): raise ValueError('Invalid fetch cache status')
         url=canonical_url(url)
         with self.db() as c:
-            c.execute('INSERT INTO publication_fetch_cache(article_id,url,etag,last_modified,fetched_at,status,reason,retry_after,content_type) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET url=excluded.url,etag=excluded.etag,last_modified=excluded.last_modified,fetched_at=excluded.fetched_at,status=excluded.status,reason=excluded.reason,retry_after=excluded.retry_after,content_type=excluded.content_type',(int(article_id),url,str(etag or '')[:1000],str(last_modified or '')[:200],now(),status,str(reason or '')[:500],max(0.0,float(retry_after or 0)),str(content_type or '')[:200]))
+            c.execute('INSERT INTO publication_fetch_cache(article_id,url,etag,last_modified,fetched_at,status,reason,retry_after,content_type,documents_checked) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET url=excluded.url,etag=excluded.etag,last_modified=excluded.last_modified,fetched_at=excluded.fetched_at,status=excluded.status,reason=excluded.reason,retry_after=excluded.retry_after,content_type=excluded.content_type,documents_checked=excluded.documents_checked',(int(article_id),url,str(etag or '')[:1000],str(last_modified or '')[:200],now(),status,str(reason or '')[:500],max(0.0,float(retry_after or 0)),str(content_type or '')[:200],int(bool(documents_checked))))
     def job_options(self,job_id):
         rows=self.rows('SELECT force_refresh,include_pdf FROM extraction_jobs WHERE id=?',(int(job_id),))
         if not rows: raise ValueError('Extraction job not found')
