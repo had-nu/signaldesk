@@ -58,10 +58,10 @@ class TestCollectionExport(unittest.TestCase):
         self.assertIn(f'- Original URL: <{self.article["url"]}>', markdown)
         self.assertIn('- Content level: L3 (Full text)', markdown)
         self.assertIn('- Extraction status: Completed', markdown)
-        self.assertIn('##### Snippet', markdown)
-        self.assertIn('##### Executive summary', markdown)
+        self.assertNotIn('##### Snippet', markdown)
+        self.assertNotIn('##### Executive summary', markdown)
         self.assertIn('##### Full text', markdown)
-        self.assertIn('PUBLISHER SUMMARY UNIQUE', markdown)
+        self.assertNotIn('PUBLISHER SUMMARY UNIQUE', markdown)
         self.assertIn('FULL TEXT UNIQUE', markdown)
         self.assertIn('**Page 2**', markdown)
         self.assertIn('##### Associated documents', markdown)
@@ -87,12 +87,15 @@ class TestCollectionExport(unittest.TestCase):
 
         best = export_collection(self.store, {**base, 'content_mode': 'best_available'})['markdown']
         self.assertIn('FULL MODE UNIQUE', best)
-        self.assertIn('SUMMARY MODE UNIQUE', best)
-        self.assertIn('##### Snippet', best)
+        self.assertNotIn('SUMMARY MODE UNIQUE', best)
+        self.assertNotIn('##### Snippet', best)
+        self.assertNotIn('##### Executive summary', best)
+        self.assertIn('##### Full text', best)
 
         summaries = export_collection(self.store, {**base, 'content_mode': 'executive_summaries'})['markdown']
         self.assertNotIn('FULL MODE UNIQUE', summaries)
         self.assertIn('SUMMARY MODE UNIQUE', summaries)
+        self.assertIn('##### Snippet', summaries)
         self.assertIn('| Partial text | 1 |', summaries)
 
         snippets = export_collection(self.store, {**base, 'content_mode': 'snippets_only'})['markdown']
@@ -116,12 +119,34 @@ class TestCollectionExport(unittest.TestCase):
 
         without_snippet = export_collection(self.store, {**base, 'content_mode': 'best_available', 'include_snippets': False})['markdown']
         self.assertNotIn('##### Snippet', without_snippet)
-        self.assertIn('##### Executive summary', without_snippet)
+        self.assertNotIn('##### Executive summary', without_snippet)
         self.assertIn('##### Full text', without_snippet)
 
         without_summary = export_collection(self.store, {**base, 'content_mode': 'best_available', 'include_summaries': False})['markdown']
         self.assertNotIn('##### Executive summary', without_summary)
+        self.assertNotIn('##### Snippet', without_summary)
         self.assertIn('##### Full text', without_summary)
+
+    def test_best_available_does_not_repeat_lower_level_content(self):
+        self.store.add_content(self.article['id'], ContentRecord('summary', 'html', 'L2', 'SUMMARY REPEATED UNIQUE', 'https://example.com/summary'))
+        self.add_full_text(self.article['id'], 'FULL TEXT REPEATED UNIQUE')
+
+        markdown = export_collection(self.store, {'title': 'No repetition', 'story_ids': [self.story['id']], 'content_mode': 'best_available'})['markdown']
+
+        self.assertEqual(markdown.count('FULL TEXT REPEATED UNIQUE'), 1)
+        self.assertNotIn('SUMMARY REPEATED UNIQUE', markdown)
+        self.assertNotIn('##### Snippet', markdown)
+        self.assertNotIn('##### Executive summary', markdown)
+        self.assertIn('| Full text | 1 |', markdown)
+
+    def test_metadata_only_coverage_reflects_exported_content(self):
+        self.add_full_text(self.article['id'], 'METADATA FULL TEXT UNIQUE')
+
+        markdown = export_collection(self.store, {'title': 'Metadata coverage', 'story_ids': [self.story['id']], 'content_mode': 'metadata_only'})['markdown']
+
+        self.assertIn('| Metadata only | 1 |', markdown)
+        self.assertNotIn('| Full text | 1 |', markdown)
+        self.assertNotIn('METADATA FULL TEXT UNIQUE', markdown)
 
     def test_export_preserves_event_order_and_deduplicates_full_text(self):
         other_detail = self.store.detail(self.other_story['id'])

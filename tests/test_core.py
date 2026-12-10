@@ -15,6 +15,12 @@ class TestCore(unittest.TestCase):
         a=list(parse_feed(RSS,'https://example.com'))[0];self.assertEqual(a['url'],'https://example.com/post'); self.assertEqual(a['text'],'Test excerpt');self.assertIn('2026-12-08',a['published']);self.assertEqual(list(parse_feed(ATOM,'https://example.com'))[0]['url'],'https://example.com/atom');self.assertEqual(extract(a['title']),['CVE-2099-1234'])
     def test_dedup_clusters_preserve_provenance(self):
         a=list(parse_feed(RSS,'https://example.com'))[0];self.assertEqual(self.store.ingest(self.s1,[a]),1);self.assertEqual(self.store.ingest(self.s1,[a]),0);b=dict(a,url='https://example.org/second'); self.store.ingest(self.s2,[b]);result=self.store.stories('CVE-2099-1234');self.assertEqual(len(result),1);self.assertEqual(result[0]['article_count'],2);self.assertEqual(result[0]['publisher_count'],2);self.assertEqual(len(self.store.detail(result[0]['id'])['articles']),2)
+    def test_distinct_cves_are_not_merged_by_boilerplate_body(self):
+        body='This CVE was assigned by the same vendor. Boilerplate body.'
+        self.store.ingest(self.s1,[{'title':'Chromium CVE-2099-1111: Use after free in DOM.','url':'https://example.com/a','text':body,'published':now()}])
+        self.store.ingest(self.s1,[{'title':'Chromium CVE-2099-2222: Use after free in SVG.','url':'https://example.com/b','text':body,'published':now()}])
+        self.assertEqual(len(self.store.stories()),2)
+
     def test_search_research_evidence_export(self):
         self.store.ingest(self.s1,list(parse_feed(RSS,'https://example.com')));s=self.store.stories('gateway')[0];sid=s['id'];a=self.store.detail(sid)['articles'][0];self.store.update_story(sid,{'status':'reviewed','notes':'Analyst note','pinned':True});self.store.add_evidence(sid,{'claim':'Fictional claim','article_id':a['id'],'assessment':'Unverified'});self.assertEqual(len(self.store.stories(pinned=True)),1);self.assertEqual(len(self.store.stories(category='Vulnerability')),1);self.assertIn('Fictional claim',export_story(self.store.detail(sid)));self.assertIn('Analyst note',export_story(self.store.detail(sid)))
     def test_split(self):

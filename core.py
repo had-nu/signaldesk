@@ -252,8 +252,12 @@ class Store:
                     start=(d-dt.timedelta(days=10)).isoformat(); end=(d+dt.timedelta(days=10)).isoformat()
                     candidates=c.execute('SELECT a.story_id,a.title,a.body,a.entities FROM articles a WHERE a.demo=? AND coalesce(a.published,a.collected) BETWEEN ? AND ? ORDER BY a.collected DESC LIMIT 500',(int(demo),start,end)).fetchall()
                     best=0
+                    current_cves={x for x in ent if x.startswith('CVE-')}
                     for old in candidates:
-                        score,shared=similarity(a['title'],old['title']); common=set(ent)&set(json.loads(old['entities'])); cves=[x for x in common if x.startswith('CVE-')]
+                        old_entities=set(json.loads(old['entities']))
+                        old_cves={x for x in old_entities if x.startswith('CVE-')}
+                        if current_cves and old_cves and not (current_cves & old_cves): continue
+                        score,shared=similarity(a['title'],old['title']); common=set(ent)&old_entities; cves=[x for x in common if x.startswith('CVE-')]
                         if cves and score>=.16: score+=.32
                         if score>=.48 and len(shared)>=2 and score>best:
                             best=score; sid=old['story_id']; reason=f'Candidate title match {min(score,1):.2f}; shared: '+', '.join(shared[:8])
@@ -687,11 +691,6 @@ def _prepare_export_article(article, mode, include_snippets, include_summaries):
     if mode == 'best_available':
         best = _export_best(candidates)
         sections = [best] if best else []
-        for content_type in ('snippet', 'summary'):
-            extra = next((item for item in candidates if item['content_type'] == content_type and item is not best), None)
-            if extra:
-                sections.append(extra)
-        sections.sort(key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
     elif mode == 'executive_summaries':
         sections = sorted(candidates, key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
     elif mode == 'snippets_only':
@@ -722,8 +721,8 @@ def _prepare_export_article(article, mode, include_snippets, include_summaries):
             problem_list.append(('document', document['title'] or document['url'], document['extraction_status'], document['error_reason']))
     return {
         'article': article,
-        'level': best_level([item['content_level'] for item in candidates]),
-        'best': _export_best(candidates),
+        'level': best_level([item['content_level'] for item in sections], default='L0'),
+        'best': _export_best(sections),
         'sections': sections,
         'status': summary,
         'issues': problem_list,
