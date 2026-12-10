@@ -209,6 +209,8 @@ Failure to retrieve one resource shall not prevent the processing of other permi
 | FR-005 | Retain publisher-provided full text when available directly in the feed.                              |
 | FR-006 | Represent unavailable snippets explicitly rather than generating artificial text.                     |
 
+A feed item qualifies as publisher-provided full text only when it contains an explicit full-content element (`content:encoded`, Atom `content`, or JSON Feed `content_html`/`content_text`). A long `description` or `summary` remains a snippet regardless of length.
+
 An excerpt derived from the first paragraphs of a public article shall be identified as a **derived excerpt**, not as a publisher-provided summary.
 
 ### **6.2. HTML extraction**
@@ -273,6 +275,8 @@ This is a mandatory component of the feature, not an optional improvement.
 | Invalid TLS certificate          | Reject connection                             |
 
 The application shall not use proxy rotation, fabricated crawler identities, authentication cookies, paywall-removal services or alternate publisher endpoints intended to circumvent restrictions.
+
+When a restriction is detected, embedded machine-readable content such as JSON-LD `articleBody` shall be ignored. It shall not replace the public preview or be treated as publicly available text.
 
 ### **7.2. Application security requirements**
 
@@ -440,6 +444,8 @@ These values are proposed defaults and shall be configurable where appropriate.
 The existing content shall remain accessible when an attempted refresh fails.
 
 The extraction cache shall support conditional HTTP requests through `ETag` and `Last-Modified` when available.
+
+The cache shall distinguish HTML retrieval validity from linked-document coverage. A later run that enables PDF retrieval shall perform the missing document pass even when the cached HTML remains valid.
 
 An explicit user action shall permit re-extraction of an individual publication.
 
