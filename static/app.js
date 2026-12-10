@@ -81,7 +81,7 @@ async function selectMatching(){
 }
 async function exportCollection(){
  const ids=[...selected.keys()];if(!ids.length)return;
- const button=$('#export-collection');if(button)button.disabled=true;
+ const button=$('#export-collection');if(button){button.disabled=true;button.textContent='Generating…';}
  try{
   const response=await fetch('/api/export/collection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:exportTitle.trim()||'Intelligence Collection',story_ids:ids,format:'markdown',content_mode:exportMode,include_snippets:true,include_summaries:true,include_documents:exportDocuments,include_notes:exportNotes,include_evidence:exportEvidence,include_source_register:exportSources,query,categories:category})});
   if(!response.ok){let message=response.statusText;try{const value=await response.json();message=value.error||message;}catch(_){}throw new Error(message);}
@@ -90,7 +90,7 @@ async function exportCollection(){
   link.href=url;link.download=match?match[1]:'signaldesk-collection.md';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
   const events=response.headers.get('X-Collection-Events')||String(ids.length),publications=response.headers.get('X-Collection-Publications')||'?';
   notify(`Collection exported: ${events} event${Number(events)===1?'':'s'}, ${publications} publication${Number(publications)===1?'':'s'}.`);
- }catch(e){failure(e);}finally{if($('#export-collection'))$('#export-collection').disabled=false;}
+ }catch(e){failure(e);}finally{const current=$('#export-collection');if(current){current.disabled=false;current.textContent=`Export ${selected.size} event${selected.size===1?'':'s'} (.md)`;}}
 }
 async function startBulkJob(){
  const ids=[...selected.keys()];if(!ids.length)return;
