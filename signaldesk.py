@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from core import Store, CATEGORIES, export_story, now
+from core import Store, CATEGORIES, export_story, export_collection, now
 from extraction.jobs import ExtractionRunner, parse_job_id
 
 STATIC=Path(__file__).with_name('static')
@@ -91,6 +91,10 @@ def handler(store,port,extraction=None):
                     with store.db() as c:c.execute('INSERT INTO watches(name,query,priority,created) VALUES(?,?,?,?)',(name,query,priority,now()))
                 elif p.startswith('/api/watch/'):
                     with store.db() as c:c.execute('DELETE FROM watches WHERE id=?',(int(p.split('/')[3]),))
+                elif p=='/api/export/collection':
+                    result=export_collection(store,o)
+                    self.send_bytes(result['markdown'].encode('utf-8'),'text/markdown; charset=utf-8',extra={'Content-Disposition':f'attachment; filename="{result["filename"]}"','X-Collection-ID':result['collection_id'],'X-Collection-Events':str(result['events']),'X-Collection-Publications':str(result['publications'])})
+                    return
                 elif p=='/api/extraction/jobs':
                     story_ids=o.get('story_ids')
                     if not isinstance(story_ids,list):raise ValueError('story_ids must be a list')

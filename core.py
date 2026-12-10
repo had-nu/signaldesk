@@ -549,3 +549,431 @@ def export_story(story):
     out += ['', '## Evidence register']
     for e in story['evidence']: out += ['',f'- EVD-{e["id"]:06d}: {e["claim"]} ({e["assessment"]})',f'  Publication ID: {e["article_id"] or "Not specified"}',f'  Notes: {e["notes"]}']
     return '\n'.join(out)+'\n'
+
+
+EXPORT_MODE_LABELS = {
+    'best_available': 'Best available content',
+    'executive_summaries': 'Executive summaries and snippets',
+    'snippets_only': 'Snippets only',
+    'metadata_only': 'Metadata only',
+}
+EXPORT_LEVEL_LABELS = {'L3': 'Full text', 'L2': 'Partial text', 'L1': 'Snippet only', 'L0': 'Metadata only'}
+EXPORT_LEVEL_ORDER = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
+EXPORT_TYPE_ORDER = {'snippet': 1, 'summary': 2, 'full_text': 3, 'pdf': 4}
+EXPORT_STATUS_LABELS = {'pending': 'Pending', 'extracting': 'Extracting', 'completed': 'Completed', 'restricted': 'Restricted', 'failed': 'Failed', 'unsupported': 'Unsupported', 'cancelled': 'Cancelled'}
+EXPORT_CONTENT_LABELS = {'snippet': 'Snippet', 'summary': 'Summary', 'full_text': 'Full text', 'pdf': 'PDF'}
+
+
+def _md_inline(value):
+    text = ' '.join(str(value or '').split())
+    text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    text = text.replace('\\', '\\\\')
+    for char in '`*_[]|~#':
+        text = text.replace(char, '\\' + char)
+    return text
+
+
+def _md_body(value):
+    text = str(value or '').replace('\r\n', '\n').replace('\r', '\n')
+    lines = []
+    for raw in text.split('\n'):
+        line = raw.strip()
+        if not line:
+            lines.append('')
+            continue
+        marker = re.fullmatch(r'\[Page (\d+)\]', line)
+        if marker:
+            if lines and lines[-1] != '':
+                lines.append('')
+            lines += [f'**Page {marker.group(1)}**', '']
+            continue
+        line = line.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+        line = line.replace('\\', '\\\\')
+        for char in '`*_[]|~#':
+            line = line.replace(char, '\\' + char)
+        if re.match(r'^\d+[.)]\s', line):
+            line = re.sub(r'^(\d+)([.)])', r'\1\\\2', line, count=1)
+        elif line[0] in '-+':
+            line = '\\' + line
+        elif re.fullmatch(r'=+', line):
+            line = '\\' + line
+        lines.append(line)
+    text = '\n'.join(lines)
+    return re.sub(r'\n{3,}', '\n\n', text).strip()
+
+
+def _md_url(value):
+    url = str(value or '').strip()
+    if not url:
+        return 'Not recorded'
+    if urllib.parse.urlsplit(url).scheme.lower() not in ('http', 'https'):
+        return _md_inline(url)
+    url = re.sub(r'[\s<>`"|]', lambda match: urllib.parse.quote(match.group(0), safe=''), url)
+    return f'<{url}>'
+
+
+def _md_code(value):
+    text = ' '.join(str(value or '').split())
+    if not text:
+        return 'No reason recorded'
+    longest = max((len(run) for run in re.findall(r'`+', text)), default=0)
+    fence = '`' * (longest + 1)
+    return f'{fence}{text}{fence}'
+
+
+def _export_slug(value):
+    slug = re.sub(r'[^a-z0-9]+', '-', str(value or '').lower()).strip('-')
+    return slug[:60].rstrip('-') or 'collection'
+
+
+def _export_level(value):
+    return EXPORT_LEVEL_LABELS.get(value, 'Metadata only')
+
+
+def _export_status(value):
+    return EXPORT_STATUS_LABELS.get(value, str(value).title())
+
+
+def _export_best(records):
+    return max(records, key=lambda item: (EXPORT_LEVEL_ORDER.get(item['content_level'], 0), EXPORT_TYPE_ORDER.get(item['content_type'], 0)), default=None)
+
+
+def _export_allowed_types(mode, include_snippets, include_summaries):
+    if mode == 'metadata_only':
+        return set()
+    types = set()
+    if include_snippets:
+        types.add('snippet')
+    if include_summaries:
+        types.add('summary')
+    if mode == 'best_available':
+        types.update(('full_text', 'pdf'))
+    elif mode == 'snippets_only':
+        types.discard('summary')
+    return types
+
+
+def _synthetic_snippet(article):
+    body = (article.get('body') or '').strip()
+    if not body:
+        return None
+    return {
+        'id': None,
+        'content_type': 'snippet',
+        'content_format': 'feed',
+        'content_level': 'L1',
+        'text_content': body,
+        'origin_url': article['url'],
+        'retrieved_at': article['collected'],
+        'content_hash': hashlib.sha256(body.encode('utf-8')).hexdigest(),
+        'word_count': len(body.split()),
+        'extractor_version': 'collected-feed',
+        'status': 'completed',
+        'error_reason': '',
+        'is_truncated': False,
+        'synthetic': True,
+    }
+
+
+def _prepare_export_article(article, mode, include_snippets, include_summaries):
+    contents = [dict(item) for item in article.get('contents', [])]
+    completed = [item for item in contents if item['status'] == 'completed' and (item.get('text_content') or '').strip()]
+    synthetic = None
+    if include_snippets and mode != 'metadata_only' and not any(item['content_type'] == 'snippet' for item in completed):
+        synthetic = _synthetic_snippet(article)
+    candidates = completed + ([synthetic] if synthetic else [])
+    allowed = _export_allowed_types(mode, include_snippets, include_summaries)
+    candidates = [item for item in candidates if item['content_type'] in allowed]
+    if mode == 'best_available':
+        best = _export_best(candidates)
+        sections = [best] if best else []
+        for content_type in ('snippet', 'summary'):
+            extra = next((item for item in candidates if item['content_type'] == content_type and item is not best), None)
+            if extra:
+                sections.append(extra)
+        sections.sort(key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
+    elif mode == 'executive_summaries':
+        sections = sorted(candidates, key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
+    elif mode == 'snippets_only':
+        sections = [item for item in candidates if item['content_type'] == 'snippet']
+    else:
+        sections = []
+    statuses = [item['status'] for item in contents] + [document['extraction_status'] for document in article.get('documents', [])]
+    issues = sorted({status for status in statuses if status != 'completed'})
+    feed_only = bool(completed) and all(item['content_type'] == 'snippet' and item['content_format'] == 'feed' for item in completed) and not any(document['extraction_status'] == 'completed' for document in article.get('documents', []))
+    if synthetic or feed_only:
+        summary = 'Feed content only'
+    elif 'completed' in statuses:
+        summary = 'Completed'
+    elif issues:
+        summary = ', '.join(_export_status(status) for status in issues)
+    else:
+        summary = 'Not extracted'
+    if summary != 'Feed content only' and issues and 'completed' in statuses:
+        summary += '; issues: ' + ', '.join(_export_status(status) for status in issues)
+    elif summary == 'Feed content only' and issues:
+        summary += '; issues: ' + ', '.join(_export_status(status) for status in issues)
+    problem_list = []
+    for item in contents:
+        if item['status'] != 'completed':
+            problem_list.append(('content', item['content_type'], item['status'], item['error_reason']))
+    for document in article.get('documents', []):
+        if document['extraction_status'] != 'completed':
+            problem_list.append(('document', document['title'] or document['url'], document['extraction_status'], document['error_reason']))
+    return {
+        'article': article,
+        'level': best_level([item['content_level'] for item in candidates]),
+        'best': _export_best(candidates),
+        'sections': sections,
+        'status': summary,
+        'issues': problem_list,
+        'truncated': [item for item in contents if item['is_truncated']],
+        'synthetic': synthetic,
+    }
+
+
+def export_collection(store, options):
+    if not isinstance(options, dict):
+        raise ValueError('Expected export options')
+    export_format = str(options.get('format') or 'markdown').strip().lower()
+    if export_format != 'markdown':
+        raise ValueError('Only Markdown export is supported')
+    mode = str(options.get('content_mode') or 'best_available').strip().lower()
+    if mode not in EXPORT_MODE_LABELS:
+        raise ValueError('Invalid export mode')
+    story_ids = options.get('story_ids')
+    if not isinstance(story_ids, list):
+        raise ValueError('story_ids must be a list')
+    ids = []
+    for value in story_ids:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            raise ValueError('Invalid event identifier')
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        raise ValueError('No events selected')
+    if len(ids) > 200:
+        raise ValueError('Maximum 200 events per collection export')
+
+    title = (str(options.get('title') or 'Intelligence Collection').strip() or 'Intelligence Collection')[:200]
+    query = str(options.get('query') or '').strip()[:300]
+    category_filter = str(options.get('categories') or '').strip()[:300]
+    include_snippets = bool(options.get('include_snippets', True))
+    include_summaries = bool(options.get('include_summaries', True))
+    include_documents = bool(options.get('include_documents', True))
+    include_notes = bool(options.get('include_notes', True))
+    include_evidence = bool(options.get('include_evidence', True))
+    include_source_register = bool(options.get('include_source_register', True))
+
+    with store.db() as connection:
+        marks = ','.join('?' * len(ids))
+        found = {row[0] for row in connection.execute(f'SELECT id FROM stories WHERE id IN ({marks})', ids)}
+    if found != set(ids):
+        raise ValueError('Unknown event selected')
+    stories = {story_id: store.detail(story_id) for story_id in ids}
+    publications = sum(len(story['articles']) for story in stories.values())
+    if publications > 500:
+        raise ValueError('Maximum 500 publications per collection export')
+
+    prepared = []
+    coverage = Counter()
+    all_issues = []
+    truncated = []
+    source_ids = sorted({article['source_id'] for story in stories.values() for article in story['articles']})
+    for story_id in ids:
+        story = stories[story_id]
+        articles = []
+        for article in story['articles']:
+            item = _prepare_export_article(article, mode, include_snippets, include_summaries)
+            coverage[item['level']] += 1
+            for kind, label, status, reason in item['issues']:
+                all_issues.append((article['id'], article['title'], kind, label, status, reason))
+            for record in item['truncated']:
+                truncated.append((article['id'], article['title'], record['content_type']))
+            articles.append(item)
+        prepared.append((story, articles))
+    sources = {}
+    if source_ids:
+        marks = ','.join('?' * len(source_ids))
+        for row in store.rows(f'SELECT id,name,url,kind,reliability,notes FROM sources WHERE id IN ({marks})', source_ids):
+            sources[row['id']] = row
+
+    stamp = dt.datetime.now(UTC)
+    collection_id = 'COL-' + stamp.strftime('%Y%m%d-%H%M%S')
+    filename = f'signaldesk-collection-{_export_slug(title)}-{stamp.strftime("%Y%m%dT%H%M%SZ")}.md'
+    generated = stamp.isoformat(timespec='seconds').replace('+00:00', 'Z')
+    out = [
+        '# Intelligence Collection',
+        '',
+        '## 1. Collection metadata',
+        '',
+        f'- Collection ID: {collection_id}',
+        f'- Title: {_md_inline(title)}',
+        f'- Generated at: {generated}',
+        f'- Search query: {_md_inline(query) if query else "Not specified"}',
+        f'- Categories: {_md_inline(category_filter) if category_filter else "All"}',
+        f'- Export mode: {EXPORT_MODE_LABELS[mode]}',
+        f'- Events selected: {len(ids)}',
+        f'- Publications included: {publications}',
+        '',
+        '## 2. Collection coverage',
+        '',
+        '| Content level | Publications |',
+        '| --- | ---: |',
+    ]
+    for level in ('L3', 'L2', 'L1', 'L0'):
+        out.append(f'| {EXPORT_LEVEL_LABELS[level]} | {coverage.get(level, 0)} |')
+    out += ['', 'Coverage counts each included publication once at its best level for this export. It does not imply that better content is unavailable.', '', '## 3. Intelligence events', '']
+
+    seen_fulltext = {}
+    seen_documents = {}
+    for story, articles in prepared:
+        categories = sorted({category for item in articles for category in item['article']['categories']})
+        out += [f'### EVT-{story["id"]:06d} — {_md_inline(story["title"])}', '', f'- Status: {_md_inline(story["status"].title())}', f'- Categories: {_md_inline(", ".join(categories)) if categories else "None"}', f'- Publications: {len(articles)}', '']
+        if not articles:
+            out += ['No publications associated with this event.', '']
+        for item in articles:
+            article = item['article']
+            level = item['level']
+            best = item['best']
+            out += [f'#### PUB-{article["id"]:06d} — {_md_inline(article["title"])}', '', f'- Publisher: {_md_inline(article["publisher"])}', f'- Source ID: SRC-{article["source_id"]:06d}', f'- Source reliability: {_md_inline(article["reliability"])}', f'- Published at: {_md_inline(article["published"] or "Unknown")}', f'- Retrieved at: {_md_inline(article["collected"])}', f'- Original URL: {_md_url(article["url"])}', f'- Content level: {level} ({_export_level(level)})', f'- Extraction status: {_md_inline(item["status"])}']
+            if best and best.get('content_hash'):
+                out.append(f'- Extracted text SHA-256: `{best["content_hash"]}`')
+            else:
+                out.append('- Extracted text SHA-256: Not recorded')
+            out.append('')
+            document_by_url = {document['url']: document for document in article.get('documents', [])}
+            for record in item['sections']:
+                heading = {'snippet': 'Snippet', 'summary': 'Executive summary', 'full_text': 'Full text', 'pdf': 'Full text (PDF)'}.get(record['content_type'], 'Content')
+                out += [f'##### {heading}', '']
+                body = _md_body(record['text_content'])
+                document = document_by_url.get(record['origin_url'])
+                dedupe_key = None
+                if record['content_type'] == 'pdf' and document and document.get('file_hash'):
+                    dedupe_key = ('document', document['file_hash'])
+                elif record['content_type'] in ('full_text', 'pdf') and record.get('content_hash'):
+                    dedupe_key = ('text', record['content_hash'])
+                if dedupe_key and dedupe_key in seen_fulltext:
+                    out += [f'Content identical to {seen_fulltext[dedupe_key]}; the body is omitted to avoid duplication. The source reference and metadata are retained.', '']
+                else:
+                    if dedupe_key:
+                        seen_fulltext[dedupe_key] = f'PUB-{article["id"]:06d}'
+                    out += [body or 'No text recorded.', '']
+                if record.get('synthetic'):
+                    origin = 'Collected feed excerpt (legacy feed content).'
+                elif record['content_type'] == 'snippet' and record['content_format'] == 'feed':
+                    origin = 'Original feed snippet.'
+                elif record['content_type'] == 'snippet':
+                    origin = 'Derived excerpt from the public page.'
+                elif record['content_type'] == 'summary':
+                    origin = 'Publisher-provided summary.'
+                elif record['content_type'] == 'pdf':
+                    origin = 'Extracted public PDF text.'
+                else:
+                    origin = 'Extracted public page text.'
+                out += [f'- Source: {origin}', f'- Origin URL: {_md_url(record["origin_url"])}', f'- Retrieved at: {_md_inline(record["retrieved_at"] or "Unknown")}', f'- Extractor: {_md_inline(record["extractor_version"])}']
+                if record['content_type'] == 'pdf' and document and document.get('page_count') is not None:
+                    out.append(f'- Pages: {document["page_count"]}')
+                if record.get('content_hash'):
+                    out.append(f'- Text SHA-256: `{record["content_hash"]}`')
+                if record.get('is_truncated'):
+                    out.append('- Truncated: Yes; the stored text may be incomplete.')
+                out.append('')
+            if item['issues']:
+                out += ['##### Extraction issues', '']
+                for kind, label, status, reason in item['issues']:
+                    if kind == 'content':
+                        out.append(f'- Content {EXPORT_CONTENT_LABELS.get(label, label)} — {_export_status(status)}: {_md_code(reason)}')
+                    else:
+                        out.append(f'- Document {_md_inline(label)} — {_export_status(status)}: {_md_code(reason)}')
+                out.append('')
+            if include_documents and article.get('documents'):
+                out += ['##### Associated documents', '']
+                for document in article['documents']:
+                    out.append(f'- **{_md_inline(document["title"] or document["url"])}**')
+                    out.append(f'  - URL: {_md_url(document["url"])}')
+                    out.append(f'  - SHA-256: `{document["file_hash"]}`' if document['file_hash'] else '  - SHA-256: Not recorded')
+                    if document.get('mime_type'):
+                        out.append(f'  - MIME type: {_md_inline(document["mime_type"])}')
+                    if document.get('page_count') is not None:
+                        out.append(f'  - Pages: {document["page_count"]}')
+                    if document.get('file_size') is not None:
+                        out.append(f'  - Size: {document["file_size"]} bytes')
+                    if document.get('retrieved_at'):
+                        out.append(f'  - Retrieved at: {_md_inline(document["retrieved_at"])}')
+                    out.append(f'  - Extraction status: {_export_status(document["extraction_status"])}')
+                    if document.get('error_reason'):
+                        out.append(f'  - Reason: {_md_inline(document["error_reason"])}')
+                    if document.get('file_hash'):
+                        previous = seen_documents.get(document['file_hash'])
+                        if previous and previous != article['id']:
+                            out.append(f'  - Duplicate document hash also referenced by PUB-{previous:06d}; every source reference is retained.')
+                        elif not previous:
+                            seen_documents[document['file_hash']] = article['id']
+                    out.append('')
+        if include_notes:
+            out += ['#### Analyst notes', '', 'Analyst-authored material; it is not publisher content.', '']
+            notes = _md_body(story.get('notes') or '')
+            out += [notes or 'No analyst notes recorded.', '']
+        if include_evidence:
+            out += ['#### Evidence register', '', 'Analyst assessments; they are not publisher content.', '']
+            if story.get('evidence'):
+                for evidence in story['evidence']:
+                    linked = f'PUB-{evidence["article_id"]:06d}' if evidence.get('article_id') else 'Not linked'
+                    out += [f'- **EVD-{evidence["id"]:06d}** — {_md_inline(evidence["claim"])}', f'  - Assessment: {_md_inline(evidence["assessment"])}', f'  - Linked publication: {linked}', f'  - Notes: {_md_inline(evidence["notes"]) or "None"}', f'  - Created at: {_md_inline(evidence["created"])}']
+                out.append('')
+            else:
+                out += ['No evidence claims recorded.', '']
+
+    section = 4
+    if include_source_register:
+        out += [f'## {section}. Source register', '', 'Only sources referenced by the selected publications are listed. Reliability reflects your source register, not an independent assessment.', '', '| Source ID | Name | Type | Reliability | Feed URL | Notes |', '| --- | --- | --- | --- | --- | --- |']
+        if not source_ids:
+            out += ['| — | No sources referenced | — | — | — | — |']
+        for source_id in source_ids:
+            source = sources.get(source_id)
+            if not source:
+                continue
+            out.append(f'| SRC-{source_id:06d} | {_md_inline(source["name"])} | {_md_inline(source["kind"])} | {_md_inline(source["reliability"])} | {_md_url(source["url"])} | {_md_inline(source["notes"]) or "—"} |')
+        out.append('')
+        section += 1
+
+    out += [f'## {section}. Collection limitations', '', 'This section records restrictions, failures and incomplete content. It does not imply that missing content was reviewed.', '']
+    restricted = sorted({issue[0] for issue in all_issues if issue[4] == 'restricted'})
+    failed = [issue for issue in all_issues if issue[4] == 'failed']
+    cancelled = sorted({issue[0] for issue in all_issues if issue[4] == 'cancelled'})
+    pending = sorted({issue[0] for issue in all_issues if issue[4] in ('pending', 'extracting')})
+    unsupported_documents = [issue for issue in all_issues if issue[4] == 'unsupported' and issue[2] == 'document']
+    unsupported_content = sorted({issue[0] for issue in all_issues if issue[4] == 'unsupported' and issue[2] == 'content'})
+    out += [f'- Restricted publications: {len(restricted)}', f'- Failed extractions: {len(failed)}', f'- Unsupported documents: {len(unsupported_documents)}']
+    if unsupported_content:
+        out.append(f'- Unsupported content records: {len(unsupported_content)} publications')
+    if cancelled:
+        out.append(f'- Cancelled publications: {len(cancelled)}')
+    if pending:
+        out.append(f'- Pending or in-progress publications: {len(pending)}')
+    out.append(f'- Truncated content: {len(truncated)}')
+    out.append('')
+    if not all_issues and not truncated:
+        out += ['No restrictions or extraction failures were recorded for the selected publications.', '']
+    else:
+        for status in ('restricted', 'failed', 'unsupported', 'pending', 'extracting', 'cancelled'):
+            items = [issue for issue in all_issues if issue[4] == status]
+            if not items:
+                continue
+            out += [f'### {_export_status(status)}', '']
+            for article_id, article_title, kind, label, _status, reason in items:
+                label_text = EXPORT_CONTENT_LABELS.get(label, label) if kind == 'content' else _md_inline(label)
+                kind_text = 'Content' if kind == 'content' else 'Document'
+                out.append(f'- PUB-{article_id:06d} — {_md_inline(article_title)} — {kind_text} {label_text}: {_md_code(reason)}')
+            out.append('')
+        if truncated:
+            out += ['### Truncated content', '']
+            for article_id, article_title, content_type in truncated:
+                out.append(f'- PUB-{article_id:06d} — {_md_inline(article_title)} — {content_type} text is incomplete.')
+            out.append('')
+
+    out += ['---', '', "Generated by SignalDesk. Publication content remains subject to the publisher's terms; this export does not grant redistribution rights.", '']
+    markdown = re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip() + '\n'
+    return {'markdown': markdown, 'filename': filename, 'collection_id': collection_id, 'events': len(ids), 'publications': publications}

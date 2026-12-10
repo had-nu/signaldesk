@@ -124,4 +124,20 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(results[0]['match']['label'],'Full text')
         self.assertEqual(results[0]['match']['content_level'],'L2')
 
+    def test_collection_export_endpoint(self):
+        story_id=self.get('/api/stories')[0]['id']
+        detail=self.get(f'/api/story/{story_id}')
+        body,headers=self.request('/api/export/collection',{'title':'API collection','story_ids':[story_id],'content_mode':'best_available','include_source_register':True})
+        text=body.decode()
+        self.assertEqual(headers['Content-Type'],'text/markdown; charset=utf-8')
+        self.assertIn('attachment; filename="signaldesk-collection-api-collection-',headers['Content-Disposition'])
+        self.assertTrue(headers['X-Collection-ID'].startswith('COL-'))
+        self.assertIn('# Intelligence Collection',text)
+        self.assertIn(f'EVT-{story_id:06d}',text)
+        self.assertIn(f'PUB-{detail["articles"][0]["id"]:06d}',text)
+        self.assertIn('## 4. Source register',text)
+        with self.assertRaises(urllib.error.HTTPError) as e:self.request('/api/export/collection',{'story_ids':[]})
+        self.assertEqual(e.exception.code,400)
+        self.assertIn('No events selected',e.exception.read().decode())
+
 if __name__=='__main__':unittest.main()

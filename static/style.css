@@ -100,6 +100,14 @@ small,.muted { color: var(--muted); }
 .selection-chips { display: flex; gap: 4px; flex-wrap: wrap; max-height: 92px; overflow: auto; }
 .selection-chip { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 8px; background: var(--panel2); display: flex; gap: 4px; align-items: center; max-width: 100%; }
 .selection-chip button { border: 0; background: transparent; padding: 0 4px; color: var(--muted); line-height: 1; }
+.export-panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel2); padding: 8px 10px; }
+.export-panel summary { cursor: pointer; font-weight: 600; }
+.export-options { display: grid; gap: 10px; margin-top: 9px; }
+.export-options label { display: grid; gap: 4px; }
+.export-options .check { display: flex; flex-direction: row; align-items: center; gap: 7px; }
+.export-options .check input { width: auto; }
+.export-options button { justify-self: start; }
+.export-panel .hint { margin: 8px 0 0; }
 .job-panel { display: grid; gap: 6px; }
 .job-progress { margin: 4px 0 2px; }
 .job-item { display: flex; gap: 8px; align-items: flex-start; padding: 7px 0; border-top: 1px solid var(--line); }

@@ -5,7 +5,7 @@ const badge=(v,cls='')=>`<span class="badge ${cls}">${esc(v)}</span>`;
 const date=v=>v?new Date(v).toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'}):'Unknown date';
 const eid=v=>`EVT-${String(v).padStart(6,'0')}`, sid=v=>`SRC-${String(v).padStart(6,'0')}`;
 const levelLabel=v=>({L3:'Full text',L2:'Partial',L1:'Snippet',L0:'Metadata'}[v]||'Metadata'), levelBadge=v=>badge(levelLabel(v),v==='L3'?'ok':'');
-let view='feed', query='', category='', status='', data=[], info={}, searchTimer, polling=false, detailId=null, offset=0, total=0, selected=new Map(), bulkForce=false, bulkPdf=true, bulkJob=null, bulkTimer=null;
+let view='feed', query='', category='', status='', data=[], info={}, searchTimer, polling=false, detailId=null, offset=0, total=0, selected=new Map(), bulkForce=false, bulkPdf=true, bulkJob=null, bulkTimer=null, exportMode='best_available', exportNotes=true, exportEvidence=true, exportDocuments=true, exportSources=true, exportOpen=true, exportTitle='';
 async function api(path,obj){const r=await fetch(path,obj===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});const v=await r.json();if(!r.ok)throw new Error(v.error||r.statusText);return v;}
 async function apiPage(path){const r=await fetch(path);const v=await r.json();if(!r.ok)throw new Error(v.error||r.statusText);return {items:v,total:Number(r.headers.get('X-Total-Count')||v.length)};}
 function notify(msg){$('#notice').textContent=msg;}
@@ -51,10 +51,19 @@ function updateSelectionUI(){
  }else{
   const overEvents=selected.size>200,overPublications=selectedPublications()>500;
   const busy=bulkJob&&!['completed','failed','cancelled'].includes(bulkJob.state);
-  bar.innerHTML=`<div class="rowline"><strong>${selectionLabel()}</strong>${actions}</div><div class="selection-chips">${[...selected.values()].map(item=>`<span class="selection-chip">${esc(item.title.length>52?item.title.slice(0,52)+'…':item.title)}<button type="button" data-remove="${item.id}" aria-label="Remove ${esc(item.title)} from selection">×</button></span>`).join('')}</div><div class="bulk-options"><label class="check"><input id="bulk-force" type="checkbox" ${bulkForce?'checked':''}> Force refresh</label><label class="check"><input id="bulk-pdf" type="checkbox" ${bulkPdf?'checked':''}> Include PDFs</label><button id="bulk-extract" class="primary" ${busy||overEvents||overPublications?'disabled':''}>${busy?'Extraction running…':'Extract selected'}</button></div>${overEvents?'<p class="error">A job can contain at most 200 events.</p>':''}${overPublications?'<p class="error">A job can contain at most 500 publications. Remove events before extracting.</p>':''}`;
+  bar.innerHTML=`<div class="rowline"><strong>${selectionLabel()}</strong>${actions}</div><div class="selection-chips">${[...selected.values()].map(item=>`<span class="selection-chip">${esc(item.title.length>52?item.title.slice(0,52)+'…':item.title)}<button type="button" data-remove="${item.id}" aria-label="Remove ${esc(item.title)} from selection">×</button></span>`).join('')}</div><div class="bulk-options"><label class="check"><input id="bulk-force" type="checkbox" ${bulkForce?'checked':''}> Force refresh</label><label class="check"><input id="bulk-pdf" type="checkbox" ${bulkPdf?'checked':''}> Include PDFs</label><button id="bulk-extract" class="primary" ${busy||overEvents||overPublications?'disabled':''}>${busy?'Extraction running…':'Extract selected'}</button></div><details class="export-panel" ${exportOpen?'open':''}><summary>Export collection</summary><div class="export-options"><label>Collection title<input id="export-title" value="${esc(exportTitle)}" placeholder="Intelligence Collection"></label><label>Content<select id="export-mode"><option value="best_available" ${exportMode==='best_available'?'selected':''}>Best available content</option><option value="executive_summaries" ${exportMode==='executive_summaries'?'selected':''}>Executive summaries and snippets</option><option value="snippets_only" ${exportMode==='snippets_only'?'selected':''}>Snippets only</option><option value="metadata_only" ${exportMode==='metadata_only'?'selected':''}>Metadata only</option></select></label><label class="check"><input id="export-documents" type="checkbox" ${exportDocuments?'checked':''}> Documents</label><label class="check"><input id="export-notes" type="checkbox" ${exportNotes?'checked':''}> Notes</label><label class="check"><input id="export-evidence" type="checkbox" ${exportEvidence?'checked':''}> Evidence</label><label class="check"><input id="export-sources" type="checkbox" ${exportSources?'checked':''}> Source register</label><button id="export-collection" class="primary" ${overEvents||overPublications?'disabled':''}>Export ${selected.size} event${selected.size===1?'':'s'} (.md)</button></div><p class="hint">The Markdown file includes stored content, provenance and any recorded extraction failures. It is generated locally.</p></details>${overEvents?'<p class="error">Bulk actions can contain at most 200 events.</p>':''}${overPublications?'<p class="error">Bulk actions can contain at most 500 publications. Remove events before continuing.</p>':''}`;
   $('#bulk-force').onchange=e=>{bulkForce=e.target.checked;};
   $('#bulk-pdf').onchange=e=>{bulkPdf=e.target.checked;};
   $('#bulk-extract').onclick=startBulkJob;
+  const exportPanel=bar.querySelector('.export-panel');
+  if(exportPanel)exportPanel.ontoggle=()=>{exportOpen=exportPanel.open;};
+  $('#export-title').oninput=e=>{exportTitle=e.target.value;};
+  $('#export-mode').onchange=e=>{exportMode=e.target.value;};
+  $('#export-documents').onchange=e=>{exportDocuments=e.target.checked;};
+  $('#export-notes').onchange=e=>{exportNotes=e.target.checked;};
+  $('#export-evidence').onchange=e=>{exportEvidence=e.target.checked;};
+  $('#export-sources').onchange=e=>{exportSources=e.target.checked;};
+  $('#export-collection').onclick=exportCollection;
   document.querySelectorAll('[data-remove]').forEach(button=>{button.onclick=()=>{selected.delete(Number(button.dataset.remove));syncStoryChecks();updateSelectionUI();};});
  }
  $('#select-displayed').onclick=()=>addSelection(data);
@@ -69,6 +78,19 @@ async function selectMatching(){
   addSelection(selection.items||[]);
   notify(selection.truncated?`Selection limited to the first ${selection.limit} matching events.`:`${selection.events} matching event${selection.events===1?'':'s'} selected.`);
  }catch(e){failure(e);}finally{if($('#select-matching'))$('#select-matching').disabled=false;}
+}
+async function exportCollection(){
+ const ids=[...selected.keys()];if(!ids.length)return;
+ const button=$('#export-collection');if(button)button.disabled=true;
+ try{
+  const response=await fetch('/api/export/collection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:exportTitle.trim()||'Intelligence Collection',story_ids:ids,format:'markdown',content_mode:exportMode,include_snippets:true,include_summaries:true,include_documents:exportDocuments,include_notes:exportNotes,include_evidence:exportEvidence,include_source_register:exportSources,query,categories:category})});
+  if(!response.ok){let message=response.statusText;try{const value=await response.json();message=value.error||message;}catch(_){}throw new Error(message);}
+  const blob=await response.blob(),disposition=response.headers.get('Content-Disposition')||'',match=disposition.match(/filename="([^"]+)"/);
+  const url=URL.createObjectURL(blob),link=document.createElement('a');
+  link.href=url;link.download=match?match[1]:'signaldesk-collection.md';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  const events=response.headers.get('X-Collection-Events')||String(ids.length),publications=response.headers.get('X-Collection-Publications')||'?';
+  notify(`Collection exported: ${events} event${Number(events)===1?'':'s'}, ${publications} publication${Number(publications)===1?'':'s'}.`);
+ }catch(e){failure(e);}finally{if($('#export-collection'))$('#export-collection').disabled=false;}
 }
 async function startBulkJob(){
  const ids=[...selected.keys()];if(!ids.length)return;
