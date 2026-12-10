@@ -95,7 +95,7 @@ class TestCollectionExport(unittest.TestCase):
         summaries = export_collection(self.store, {**base, 'content_mode': 'executive_summaries'})['markdown']
         self.assertNotIn('FULL MODE UNIQUE', summaries)
         self.assertIn('SUMMARY MODE UNIQUE', summaries)
-        self.assertIn('##### Snippet', summaries)
+        self.assertNotIn('##### Snippet', summaries)
         self.assertIn('| Partial text | 1 |', summaries)
 
         snippets = export_collection(self.store, {**base, 'content_mode': 'snippets_only'})['markdown']
@@ -126,6 +126,13 @@ class TestCollectionExport(unittest.TestCase):
         self.assertNotIn('##### Executive summary', without_summary)
         self.assertNotIn('##### Snippet', without_summary)
         self.assertIn('##### Full text', without_summary)
+
+    def test_executive_summaries_fall_back_to_snippets(self):
+        markdown = export_collection(self.store, {'title': 'Summary fallback', 'story_ids': [self.story['id']], 'content_mode': 'executive_summaries'})['markdown']
+
+        self.assertIn('##### Snippet', markdown)
+        self.assertNotIn('##### Executive summary', markdown)
+        self.assertIn('| Snippet only | 1 |', markdown)
 
     def test_best_available_does_not_repeat_lower_level_content(self):
         self.store.add_content(self.article['id'], ContentRecord('summary', 'html', 'L2', 'SUMMARY REPEATED UNIQUE', 'https://example.com/summary'))

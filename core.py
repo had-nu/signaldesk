@@ -692,7 +692,9 @@ def _prepare_export_article(article, mode, include_snippets, include_summaries):
         best = _export_best(candidates)
         sections = [best] if best else []
     elif mode == 'executive_summaries':
-        sections = sorted(candidates, key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
+        summaries = [item for item in candidates if item['content_type'] == 'summary']
+        fallback = [item for item in candidates if item['content_type'] == 'snippet']
+        sections = sorted(summaries or fallback, key=lambda item: EXPORT_TYPE_ORDER.get(item['content_type'], 5))
     elif mode == 'snippets_only':
         sections = [item for item in candidates if item['content_type'] == 'snippet']
     else:
